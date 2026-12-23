@@ -61,6 +61,38 @@ omp install github:handsomezhuzhu/omp-better-custom-zh
 omp plugin install 'github:handsomezhuzhu/omp-better-custom-zh#main'
 ```
 
+## 更新
+
+从 GitHub 安装的用户，按插件名升级：
+
+```bash
+omp plugin upgrade better-custom-zh
+```
+
+或直接重新安装同一来源：
+
+```bash
+omp plugin install github:handsomezhuzhu/omp-better-custom-zh
+```
+
+升级后**重启 omp**。扩展代码、hooks、自定义工具不会靠 `/reload-plugins` 热更新；只有 skills / slash commands / subagents / MCP 才走 `/reload-plugins`。
+
+检查版本：
+
+```bash
+omp plugin list
+# 应显示 better-custom-zh@0.2.0 或更新版本
+```
+
+如果升级后仍是旧版本，强制重装：
+
+```bash
+omp plugin uninstall better-custom-zh
+omp plugin install github:handsomezhuzhu/omp-better-custom-zh
+```
+
+本地 `link` 的用户不需要升级命令，直接改仓库后重启 omp。
+
 本地开发用 `link`，改完重启 omp 即生效：
 
 ```bash
