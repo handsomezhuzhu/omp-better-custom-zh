@@ -36,6 +36,25 @@ omp 没有通用的「填 baseUrl + Key 新建渠道」交互界面。这个扩�
 
 ## 安装
 
+一键从 GitHub 安装：
+
+```bash
+omp plugin install github:handsomezhuzhu/omp-better-custom-zh
+```
+
+安装后重启 omp（新扩展模块不会靠 `/reload` 热加载），然后输入：
+
+```text
+/better-custom
+```
+
+也可以用 `omp install` 短命令，或指定分支/标签：
+
+```bash
+omp install github:handsomezhuzhu/omp-better-custom-zh
+omp plugin install 'github:handsomezhuzhu/omp-better-custom-zh#main'
+```
+
 本地开发用 `link`，改完重启 omp 即生效：
 
 ```bash
@@ -47,12 +66,6 @@ omp plugin link E:/omp-better-custom-zh
 ```bash
 # Windows
 xcopy /E /I E:\omp-better-custom-zh "%USERPROFILE%\.omp\agent\extensions\better-custom-zh"
-```
-
-重启 omp（新扩展模块不会靠 `/reload` 热加载），然后输入：
-
-```text
-/better-custom
 ```
 
 ## 使用顺序
