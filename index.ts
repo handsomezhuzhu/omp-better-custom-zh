@@ -356,13 +356,17 @@ async function pickMany(
 	// selection, use the checkbox select below because askDialog has no
 	// preselected option state.
 	if (ctx.ui.askDialog && initialSelected.size === 0) {
+		const askBackLabel = "← 返回上一步";
 		const result = await ctx.ui.askDialog(
 			[
 				{
 					id: "models",
 					header: "选择模型",
 					question: title,
-					options: dialogOptions,
+					options: [
+						...dialogOptions,
+						{ label: askBackLabel, description: "不选择模型，回到模型列表" },
+					],
 					multi: true,
 				},
 			],
@@ -370,6 +374,7 @@ async function pickMany(
 		);
 		if (!result || result.kind !== "submit") return null;
 		const selected = result.results[0]?.selectedOptions ?? [];
+		if (selected.includes(askBackLabel)) return null;
 		const values = selected
 			.map((label) => valueByLabel.get(label))
 			.filter((value): value is string => Boolean(value));
