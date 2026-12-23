@@ -41,6 +41,13 @@ type SelectItem = {
 
 type CommandContext = Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1];
 
+const BACK = Symbol("wizard-back");
+type BackSignal = typeof BACK;
+const BACK_VALUE = "__wizard_back__";
+function isBack(value: unknown): value is BackSignal {
+	return value === BACK;
+}
+
 const AGENT_DIR = CodingAgent.getAgentDir();
 const IS_OMP = "logger" in CodingAgent;
 // OMP prefers YAML and still accepts legacy JSON; normal Pi uses JSON only.
@@ -251,7 +258,7 @@ async function selectOne(
 	ctx: CommandContext,
 	title: string,
 	items: Array<string | SelectItem>,
-	options?: { initialIndex?: number },
+	options?: { initialIndex?: number; helpText?: string },
 ): Promise<string | null> {
 	const normalizedItems = normalizeSelectItems(items);
 	if (normalizedItems.length === 0) return null;
@@ -274,12 +281,61 @@ async function selectOne(
 
 	const picked = await ctx.ui.select(title, nativeOptions, {
 		initialIndex: options?.initialIndex,
+		...(options?.helpText ? { helpText: options.helpText } : {}),
 	});
 	if (!picked) return null;
 	return valueByLabel.get(picked) ?? null;
 }
 
-async function pickMany(ctx: CommandContext, title: string, items: ProbeItem[]): Promise<string[] | null> {
+// A selector with an explicit "back" action. Esc resolves to BACK as well, so
+// every step has the same one-step-back behavior without leaving the wizard.
+async function selectWithBack(
+	ctx: CommandContext,
+	title: string,
+	items: Array<string | SelectItem>,
+	options?: {
+		initialIndex?: number;
+		backLabel?: string;
+		backDescription?: string;
+	},
+): Promise<string | BackSignal> {
+	const picked = await selectOne(
+		ctx,
+		title,
+		[
+			...items,
+			{
+				value: BACK_VALUE,
+				label: options?.backLabel ?? "← 返回上一步",
+				description: options?.backDescription ?? "回到上一步；Esc 同样返回",
+				icon: "back",
+			},
+		],
+		{
+			initialIndex: options?.initialIndex,
+			helpText: "↑↓ 选择 · 回车确认 · Esc 返回上一步",
+		},
+	);
+	if (!picked || picked === BACK_VALUE) return BACK;
+	return picked;
+}
+
+async function inputWithBack(
+	ctx: CommandContext,
+	title: string,
+	placeholder: string,
+	options?: { secret?: boolean },
+): Promise<string | BackSignal> {
+	const value = await ctx.ui.input(title, placeholder, options);
+	return value === undefined ? BACK : value;
+}
+
+async function pickMany(
+	ctx: CommandContext,
+	title: string,
+	items: ProbeItem[],
+	options?: { initialSelected?: string[] },
+): Promise<string[] | null> {
 	if (items.length === 0) return [];
 
 	const valueByLabel = new Map<string, string>();
@@ -294,19 +350,24 @@ async function pickMany(ctx: CommandContext, title: string, items: ProbeItem[]):
 		};
 	});
 
+	const initialSelected = new Set(options?.initialSelected ?? []);
 	// Tern's ask dialog is the native multi-select: checkboxes, search,
-	// descriptions and the session theme. Hosts without it fall back to the
-	// checkbox select loop below.
-	if (ctx.ui.askDialog) {
-		const result = await ctx.ui.askDialog([
-			{
-				id: "models",
-				header: "选择模型",
-				question: title,
-				options: dialogOptions,
-				multi: true,
-			},
-		]);
+	// descriptions and the session theme. When we need to restore a prior
+	// selection, use the checkbox select below because askDialog has no
+	// preselected option state.
+	if (ctx.ui.askDialog && initialSelected.size === 0) {
+		const result = await ctx.ui.askDialog(
+			[
+				{
+					id: "models",
+					header: "选择模型",
+					question: title,
+					options: dialogOptions,
+					multi: true,
+				},
+			],
+			{ helpText: "空格勾选 · 回车确认 · Esc 返回上一步" },
+		);
 		if (!result || result.kind !== "submit") return null;
 		const selected = result.results[0]?.selectedOptions ?? [];
 		const values = selected
@@ -315,20 +376,25 @@ async function pickMany(ctx: CommandContext, title: string, items: ProbeItem[]):
 		return values.length > 0 ? values : null;
 	}
 
-	const selected = new Set<string>();
+	const selected = new Set(initialSelected);
 	while (true) {
 		const options = dialogOptions.map((option) => ({ ...option }));
 		options.push({
 			label: "✔ 完成选择",
 			description: selected.size > 0 ? `已选 ${selected.size} 个` : "至少选择一个模型",
 		});
+		options.push({
+			label: "← 返回上一步",
+			description: "回到模型列表选择",
+		});
 		const picked = await ctx.ui.select(title, options, {
 			selectionMarker: "checkbox",
 			checkedIndices: items.map((item, index) => (selected.has(item.value) ? index : -1)).filter((index) => index >= 0),
 			markableCount: items.length,
-			helpText: "空格勾选 · 回车确认 · Esc 取消",
+			helpText: "空格勾选 · 回车确认 · Esc 返回上一步",
 		});
 		if (!picked) return null;
+		if (picked === "← 返回上一步") return null;
 		if (picked === "✔ 完成选择") {
 			if (selected.size === 0) {
 				ctx.ui.notify("请至少选择一个模型。", "warning");
@@ -343,57 +409,83 @@ async function pickMany(ctx: CommandContext, title: string, items: ProbeItem[]):
 	}
 }
 
-async function promptApiKey(
+async function promptApiKeyMode(
 	ctx: CommandContext,
-): Promise<{ mode: ApiKeyMode; value?: string } | null> {
-	const choice = await selectOne(ctx, "API Key 来源", [
-		{
-			value: "literal",
-			label: "直接保存 Key",
-			description: "写入 models.yml，明文保存；适合本机测试",
-			icon: "key",
-		},
-		{
-			value: "env",
-			label: "环境变量",
-			description: "只写入 $变量名，运行时从环境读取，不落明文",
-			icon: "terminal",
-		},
-		{
-			value: "shell",
-			label: "命令读取",
-			description: "写入 !命令，运行时执行并用 stdout 作为 Key",
-			icon: "terminal",
-		},
-		{
-			value: "none",
-			label: "无密钥",
-			description: "本地或免鉴权端点；写入占位符以便 provider 正常加载",
-			icon: "x-circle",
-		},
-	]);
-	if (!choice) return null;
-	if (choice === "none") return { mode: "none" };
+	current?: ApiKeyMode,
+): Promise<ApiKeyMode | BackSignal> {
+	const modes: ApiKeyMode[] = ["literal", "env", "shell", "none"];
+	const picked = await selectWithBack(
+		ctx,
+		"API Key 来源",
+		[
+			{
+				value: "literal",
+				label: "直接保存 Key",
+				description: "写入 models.yml，明文保存；适合本机测试",
+				icon: "key",
+			},
+			{
+				value: "env",
+				label: "环境变量",
+				description: "只写入 $变量名，运行时从环境读取，不落明文",
+				icon: "terminal",
+			},
+			{
+				value: "shell",
+				label: "命令读取",
+				description: "写入 !命令，运行时执行并用 stdout 作为 Key",
+				icon: "terminal",
+			},
+			{
+				value: "none",
+				label: "无密钥",
+				description: "本地或免鉴权端点；写入占位符以便 provider 正常加载",
+				icon: "x-circle",
+			},
+		],
+		{ initialIndex: current ? Math.max(0, modes.indexOf(current)) : 0 },
+	);
+	if (isBack(picked)) return BACK;
+	return picked as ApiKeyMode;
+}
 
-	if (choice === "env") {
-		const value = await ctx.ui.input("环境变量名", "例如 OPENAI_API_KEY 或 RELAY_KEY");
-		if (value === undefined) return null;
-		const trimmed = value.trim().replace(/^\$/, "");
-		return trimmed ? { mode: "env", value: trimmed } : { mode: "none" };
+async function promptApiKeyValue(
+	ctx: CommandContext,
+	mode: Exclude<ApiKeyMode, "none">,
+	current?: string,
+): Promise<string | BackSignal> {
+	const title =
+		mode === "env"
+			? "环境变量名"
+			: mode === "shell"
+				? "获取 Key 的命令"
+				: "API Key";
+	const placeholder =
+		mode === "env"
+			? current
+				? `当前：${current}；留空保持不变`
+				: "例如 OPENAI_API_KEY 或 RELAY_KEY"
+			: mode === "shell"
+				? current
+					? `当前：${current}；留空保持不变`
+					: "例如 op read op://dev/relay/api-key"
+				: current
+					? "已设置；留空保持不变"
+					: "粘贴 Key；仅保存在本机 models.yml";
+
+	while (true) {
+		const value = await inputWithBack(ctx, title, placeholder, mode === "literal" ? { secret: true } : undefined);
+		if (isBack(value)) return BACK;
+		let trimmed = value.trim();
+		if (!trimmed && current) return current;
+		if (mode === "env") trimmed = trimmed.replace(/^\$/, "");
+		if (mode === "shell") trimmed = trimmed.replace(/^!/, "");
+		if (!trimmed) {
+			ctx.ui.notify("该值不能为空；按 Esc 返回上一步。", "warning");
+			continue;
+		}
+		return trimmed;
 	}
-
-	if (choice === "shell") {
-		const value = await ctx.ui.input("获取 Key 的命令", "例如 op read op://dev/relay/api-key");
-		if (value === undefined) return null;
-		const trimmed = value.trim().replace(/^!/, "");
-		return trimmed ? { mode: "shell", value: trimmed } : { mode: "none" };
-	}
-
-	const value = await ctx.ui.input("API Key", "粘贴 Key；仅保存在本机 models.yml", { secret: true });
-	if (value === undefined) return null;
-	const trimmed = value.trim();
-	if (!trimmed) return { mode: "none" };
-	return { mode: "literal", value: trimmed };
 }
 
 function reasoningLabel(level: ReasoningCeiling): string {
@@ -511,8 +603,10 @@ function readXhighProviderString(model: any): string | undefined {
 async function promptModelIdsOneByOne(
 	ctx: CommandContext,
 	style: ProviderStyle,
-): Promise<string[] | null> {
-	const modelIds: string[] = [];
+	options?: { allowBack?: boolean; initial?: string[] },
+): Promise<string[] | BackSignal | null> {
+	const modelIds = [...(options?.initial ?? [])];
+	const allowBack = options?.allowBack === true;
 	const firstPlaceholder =
 		style === "anthropic"
 			? "例如 claude-sonnet-4-5；留空结束"
@@ -525,17 +619,29 @@ async function promptModelIdsOneByOne(
 			: style === "ollama"
 				? "继续输入 Ollama 模型 ID；留空结束"
 				: "继续输入 OpenAI 风格模型 ID；留空结束";
+	const backHint = allowBack ? "；Esc 回退" : "";
 
 	while (true) {
 		const value = await ctx.ui.input(
-			modelIds.length === 0 ? "模型 ID" : "继续添加模型 ID",
-			modelIds.length === 0 ? firstPlaceholder : nextPlaceholder,
+			modelIds.length === 0 ? `模型 ID${backHint}` : `继续添加模型 ID${backHint}`,
+			modelIds.length === 0 ? `${firstPlaceholder}${backHint}` : `${nextPlaceholder}${backHint}`,
 		);
-		if (value === undefined) return null;
+		if (value === undefined) {
+			if (!allowBack) return null;
+			if (modelIds.length > 0) {
+				const removed = modelIds.pop();
+				ctx.ui.notify(`已移除上一个模型：${removed}；再按 Esc 返回上一步。`, "info");
+				continue;
+			}
+			return BACK;
+		}
 		const trimmed = value.trim();
 		if (!trimmed) {
 			if (modelIds.length === 0) {
-				ctx.ui.notify("至少添加一个模型。", "warning");
+				ctx.ui.notify(
+					allowBack ? "至少添加一个模型；按 Esc 返回上一步。" : "至少添加一个模型。",
+					"warning",
+				);
 				continue;
 			}
 			return modelIds;
@@ -704,22 +810,27 @@ async function editProviderFlow(ctx: CommandContext) {
 			return;
 		}
 
-		const choice = await selectOne(
-			ctx,
-			"选择要编辑的渠道",
-			providerIds.map((providerId) => {
-				const inline = describeProviderInline(providerId, config.providers?.[providerId]);
-				return {
-					value: providerId,
-					label: inline.label,
-					icon: "server",
-					suffix: inline.suffix,
-					searchText: inline.searchText,
-				};
-			}),
-			{ initialIndex: Math.min(cursor, providerIds.length - 1) },
-		);
-		if (!choice) return;
+		const editItems: SelectItem[] = providerIds.map((providerId) => {
+			const inline = describeProviderInline(providerId, config.providers?.[providerId]);
+			return {
+				value: providerId,
+				label: inline.label,
+				icon: "server",
+				suffix: inline.suffix,
+				searchText: inline.searchText,
+			};
+		});
+		editItems.push({
+			value: BACK_VALUE,
+			label: "← 返回主菜单",
+			description: "回到主菜单；Esc 同样返回",
+			icon: "back",
+		});
+		const choice = await selectOne(ctx, "选择要编辑的渠道", editItems, {
+			initialIndex: Math.min(cursor, providerIds.length - 1),
+			helpText: "↑↓ 选择 · 回车确认 · Esc 返回主菜单",
+		});
+		if (!choice || choice === BACK_VALUE) return;
 
 		cursor = providerIds.indexOf(choice);
 		await editSingleProvider(ctx, choice);
@@ -774,7 +885,7 @@ async function editSingleProvider(ctx: CommandContext, providerId: string) {
 				description: "修改 models.yml 中的 provider 名称",
 				icon: "pen",
 			},
-			{ value: "back", label: "返回", description: "回到渠道列表", icon: "back" },
+			{ value: "back", label: "← 返回渠道列表", description: "回到渠道列表", icon: "back" },
 		]);
 		if (!action || action === "back") return;
 
@@ -943,11 +1054,20 @@ async function editProviderModels(ctx: CommandContext, providerId: string) {
 			return;
 		}
 
-		const choice = await selectOne(ctx, `选择模型 · ${providerId}`, modelItems, {
-			initialIndex: Math.min(cursor, modelItems.length - 1),
+		const selectableModels = modelItems.length;
+		modelItems.push({
+			value: BACK_VALUE,
+			label: "← 返回渠道菜单",
+			description: "回到渠道操作菜单；Esc 同样返回",
+			icon: "back",
 		});
-		if (!choice) return;
+		const choice = await selectOne(ctx, `选择模型 · ${providerId}`, modelItems, {
+			initialIndex: Math.min(cursor, selectableModels - 1),
+			helpText: "↑↓ 选择 · 回车确认 · Esc 返回渠道菜单",
+		});
+		if (!choice || choice === BACK_VALUE) return;
 		cursor = modelItems.findIndex((item) => item.value === choice);
+		if (cursor < 0) return;
 
 		const deleted = await editSingleModel(ctx, providerId, choice);
 		if (deleted) cursor = Math.max(0, cursor - 1);
@@ -1013,7 +1133,7 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 				icon: "code",
 			},
 			{ value: "delete", label: "删除此模型", description: "从渠道中移除该模型", icon: "trash" },
-			{ value: "back", label: "返回", description: "回到模型列表", icon: "back" },
+			{ value: "back", label: "← 返回模型列表", description: "回到模型列表", icon: "back" },
 		]);
 		if (!field || field === "back") return false;
 
@@ -1080,38 +1200,48 @@ async function editModelOverride(ctx: CommandContext, providerId: string, modelI
 	const currentBase = typeof model?.baseUrl === "string" ? model.baseUrl : "";
 	const currentHeaders = model?.headers && typeof model.headers === "object" ? JSON.stringify(model.headers) : "";
 
-	const base = await ctx.ui.input(
-		"baseUrl 覆盖（留空 = 用渠道默认，输入 - 清除）",
-		currentBase || "例如 https://api.example.com/v1",
-	);
-	if (base === undefined) return;
-	const headers = await ctx.ui.input(
-		"请求头 JSON（留空 = 保持不变，输入 - 清除）",
-		currentHeaders || '例如 {"x-api-version":"2024-01"}',
-	);
-	if (headers === undefined) return;
+	let base = currentBase;
+	while (true) {
+		const baseInput = await inputWithBack(
+			ctx,
+			"baseUrl 覆盖（留空 = 保持不变，输入 - 清除；Esc 返回上一步）",
+			base || "例如 https://api.example.com/v1",
+		);
+		if (isBack(baseInput)) return;
+		if (baseInput.trim()) base = baseInput.trim();
 
-	let parsedHeaders: Record<string, string> | null | undefined;
-	const trimmedHeaders = headers.trim();
-	if (trimmedHeaders === "-") parsedHeaders = null;
-	else if (trimmedHeaders) {
-		try {
-			const obj = JSON.parse(trimmedHeaders);
-			if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("not an object");
-			parsedHeaders = obj;
-		} catch (error) {
-			ctx.ui.notify(`请求头 JSON 无效：${error instanceof Error ? error.message : String(error)}`, "error");
+		while (true) {
+			const headersInput = await inputWithBack(
+				ctx,
+				"请求头 JSON（留空 = 保持不变，输入 - 清除；Esc 返回上一步）",
+				currentHeaders || '例如 {"x-api-version":"2024-01"}',
+			);
+			if (isBack(headersInput)) break;
+
+			let parsedHeaders: Record<string, string> | null | undefined;
+			const trimmedHeaders = headersInput.trim();
+			if (trimmedHeaders === "-") parsedHeaders = null;
+			else if (trimmedHeaders) {
+				try {
+					const obj = JSON.parse(trimmedHeaders);
+					if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("not an object");
+					parsedHeaders = obj;
+				} catch (error) {
+					ctx.ui.notify(`请求头 JSON 无效：${error instanceof Error ? error.message : String(error)}`, "error");
+					continue;
+				}
+			}
+
+			await mutateModel(ctx, providerId, modelId, (m) => {
+				const trimmedBase = base.trim();
+				if (trimmedBase === "-") delete m.baseUrl;
+				else if (trimmedBase) m.baseUrl = trimmedBase;
+				if (parsedHeaders === null) delete m.headers;
+				else if (parsedHeaders) m.headers = parsedHeaders;
+			});
 			return;
 		}
 	}
-
-	await mutateModel(ctx, providerId, modelId, (m) => {
-		const trimmedBase = base.trim();
-		if (trimmedBase === "-") delete m.baseUrl;
-		else if (trimmedBase) m.baseUrl = trimmedBase;
-		if (parsedHeaders === null) delete m.headers;
-		else if (parsedHeaders) m.headers = parsedHeaders;
-	});
 }
 
 function modelIdOf(model: any): string {
@@ -1208,8 +1338,8 @@ async function addModelsToProvider(ctx: CommandContext, providerId: string) {
 	}
 	const style: ProviderStyle =
 		provider?.api === "anthropic-messages" ? "anthropic" : provider?.compat ? "ollama" : "openai";
-	const ids = await promptModelIdsOneByOne(ctx, style);
-	if (!ids || ids.length === 0) return;
+	const ids = await promptModelIdsOneByOne(ctx, style, { allowBack: true });
+	if (!ids || isBack(ids) || ids.length === 0) return;
 	await addModelEntriesToProvider(ctx, providerId, ids);
 }
 
@@ -1236,25 +1366,33 @@ async function deleteProviderFlow(ctx: CommandContext) {
 			return;
 		}
 
-		const choice = await selectOne(
-			ctx,
-			"选择要删除的渠道",
-			providerIds.map((providerId) => {
-				const inline = describeProviderInline(providerId, config.providers?.[providerId]);
-				return {
-					value: providerId,
-					label: inline.label,
-					icon: "server",
-					suffix: inline.suffix,
-					searchText: inline.searchText,
-				};
-			}),
-			{ initialIndex: Math.min(cursor, providerIds.length - 1) },
-		);
-		if (!choice) return;
+		const deleteItems: SelectItem[] = providerIds.map((providerId) => {
+			const inline = describeProviderInline(providerId, config.providers?.[providerId]);
+			return {
+				value: providerId,
+				label: inline.label,
+				icon: "server",
+				suffix: inline.suffix,
+				searchText: inline.searchText,
+			};
+		});
+		deleteItems.push({
+			value: BACK_VALUE,
+			label: "← 返回主菜单",
+			description: "回到主菜单；Esc 同样返回",
+			icon: "back",
+		});
+		const choice = await selectOne(ctx, "选择要删除的渠道", deleteItems, {
+			initialIndex: Math.min(cursor, providerIds.length - 1),
+			helpText: "↑↓ 选择 · 回车确认 · Esc 返回主菜单",
+		});
+		if (!choice || choice === BACK_VALUE) return;
 
 		const provider = config.providers[choice];
-		const confirmed = await ctx.ui.confirm("删除渠道？", describeProvider(choice, provider));
+		const confirmed = await ctx.ui.confirm(
+			"删除渠道？",
+			`${describeProvider(choice, provider)}\n\n取消/按 Esc 返回渠道列表。`,
+		);
 		const selectedIndex = providerIds.indexOf(choice);
 		cursor = selectedIndex;
 		if (!confirmed) continue;
@@ -1276,28 +1414,36 @@ async function deleteProviderFlow(ctx: CommandContext) {
 
 async function promptProviderStyle(
 	ctx: CommandContext,
-): Promise<{ style: ProviderStyle; api: ProviderApi } | null> {
-	const providerStyleLabel = await selectOne(ctx, "渠道协议", [
+): Promise<{ style: ProviderStyle; api: ProviderApi } | BackSignal> {
+	const providerStyleLabel = await selectWithBack(
+		ctx,
+		"渠道协议",
+		[
+			{
+				value: "openai",
+				label: "OpenAI 兼容",
+				description: "Chat Completions：/v1/chat/completions；最常见的中转协议",
+				icon: "provider-openai",
+			},
+			{
+				value: "anthropic",
+				label: "Anthropic 兼容",
+				description: "Messages：/v1/messages；Claude 系中转",
+				icon: "provider-anthropic",
+			},
+			{
+				value: "ollama",
+				label: "Ollama 兼容",
+				description: "本地 Ollama 或同类服务，通常无需鉴权",
+				icon: "provider-ollama",
+			},
+		],
 		{
-			value: "openai",
-			label: "OpenAI 兼容",
-			description: "Chat Completions：/v1/chat/completions；最常见的中转协议",
-			icon: "provider-openai",
+			backLabel: "← 返回主菜单",
+			backDescription: "退出添加渠道，回到主菜单",
 		},
-		{
-			value: "anthropic",
-			label: "Anthropic 兼容",
-			description: "Messages：/v1/messages；Claude 系中转",
-			icon: "provider-anthropic",
-		},
-		{
-			value: "ollama",
-			label: "Ollama 兼容",
-			description: "本地 Ollama 或同类服务，通常无需鉴权",
-			icon: "provider-ollama",
-		},
-	]);
-	if (!providerStyleLabel) return null;
+	);
+	if (isBack(providerStyleLabel)) return BACK;
 
 	const style: ProviderStyle =
 		providerStyleLabel === "anthropic"
@@ -1313,49 +1459,62 @@ async function promptEndpoint(
 	ctx: CommandContext,
 	style: ProviderStyle,
 	api: ProviderApi,
-): Promise<{ normalized: string; raw: string } | null> {
-	const endpointInput = await ctx.ui.input(
-		"接口地址（base URL）",
+	currentRaw?: string,
+): Promise<{ normalized: string; raw: string } | BackSignal> {
+	const placeholderBase =
 		style === "anthropic"
 			? "例如 https://api.anthropic-proxy.com/v1"
 			: style === "ollama"
 				? "例如 http://localhost:11434/v1"
-				: "例如 https://api.example.com/v1 或 http://localhost:11434/v1",
-	);
-	if (endpointInput === undefined) return null;
-	const raw = endpointInput.trim();
-	if (!raw) {
-		ctx.ui.notify("必须填写接口地址。", "error");
-		return null;
-	}
+				: "例如 https://api.example.com/v1 或 http://localhost:11434/v1";
+	const placeholder = currentRaw
+		? `当前：${currentRaw}；留空保持不变`
+		: `${placeholderBase}；Esc 返回上一步`;
 
-	try {
-		return { normalized: normalizeEndpoint(raw, api), raw };
-	} catch (error) {
-		ctx.ui.notify(`接口地址无效：${error instanceof Error ? error.message : String(error)}`, "error");
-		return null;
+	while (true) {
+		const endpointInput = await inputWithBack(ctx, "接口地址（base URL）", placeholder);
+		if (isBack(endpointInput)) return BACK;
+		const raw = endpointInput.trim() || currentRaw?.trim() || "";
+		if (!raw) {
+			ctx.ui.notify("必须填写接口地址；按 Esc 返回上一步。", "error");
+			continue;
+		}
+
+		try {
+			return { normalized: normalizeEndpoint(raw, api), raw };
+		} catch (error) {
+			ctx.ui.notify(`接口地址无效：${error instanceof Error ? error.message : String(error)}`, "error");
+		}
 	}
 }
 
-async function confirmEndpointReuse(ctx: CommandContext, normalizedEndpoint: string): Promise<boolean> {
+async function confirmEndpointReuse(
+	ctx: CommandContext,
+	normalizedEndpoint: string,
+): Promise<boolean | BackSignal> {
 	let config: ModelsConfig;
 	try {
 		config = loadModelsConfig();
 	} catch (error) {
 		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
-		return false;
+		return BACK;
 	}
 
 	const providersWithSameEndpoint = findProvidersByEndpoint(config, normalizedEndpoint);
 	if (providersWithSameEndpoint.length === 0) return true;
 
-	return ctx.ui.confirm(
+	const ok = await ctx.ui.confirm(
 		"该接口地址已存在",
-		`以下渠道已经使用这个地址：\n${providersWithSameEndpoint.map((id) => `- ${id}`).join("\n")}\n\n仍要再添加一个同地址的渠道吗？`,
+		`以下渠道已经使用这个地址：\n${providersWithSameEndpoint.map((id) => `- ${id}`).join("\n")}\n\n仍要再添加一个同地址的渠道吗？\n\n取消/按 Esc 返回上一步。`,
 	);
+	return ok ? true : BACK;
 }
 
-async function promptProviderId(ctx: CommandContext, normalizedEndpoint: string): Promise<string | null> {
+async function promptProviderId(
+	ctx: CommandContext,
+	normalizedEndpoint: string,
+	currentId?: string,
+): Promise<string | BackSignal> {
 	let existingIds = new Set<string>();
 	try {
 		existingIds = new Set(Object.keys(loadModelsConfig().providers ?? {}));
@@ -1365,16 +1524,21 @@ async function promptProviderId(ctx: CommandContext, normalizedEndpoint: string)
 
 	const providerIdSuggestion = suggestProviderId(normalizedEndpoint);
 	const suggestionTaken = existingIds.has(providerIdSuggestion);
+	const title = currentId
+		? "渠道 ID（留空保持不变）"
+		: suggestionTaken
+			? "渠道 ID（必须唯一）"
+			: `渠道 ID（留空 = ${providerIdSuggestion}）`;
+	const placeholder = currentId
+		? `当前：${currentId}；Esc 返回上一步`
+		: "例如 custom-example-com；Esc 返回上一步";
 
 	while (true) {
-		const providerNameInput = await ctx.ui.input(
-			suggestionTaken ? "渠道 ID（必须唯一）" : `渠道 ID（留空 = ${providerIdSuggestion}）`,
-			"例如 custom-example-com",
-		);
-		if (providerNameInput === undefined) return null;
-		const providerId = slugify(providerNameInput.trim() || providerIdSuggestion);
+		const providerNameInput = await inputWithBack(ctx, title, placeholder);
+		if (isBack(providerNameInput)) return BACK;
+		const providerId = slugify(providerNameInput.trim() || currentId || providerIdSuggestion);
 		if (!providerId) {
-			ctx.ui.notify("必须填写渠道 ID。", "error");
+			ctx.ui.notify("必须填写渠道 ID；按 Esc 返回上一步。", "error");
 			continue;
 		}
 
@@ -1387,7 +1551,7 @@ async function promptProviderId(ctx: CommandContext, normalizedEndpoint: string)
 		if (BUILTIN_PROVIDER_IDS.has(providerId)) {
 			const ok = await ctx.ui.confirm(
 				"覆盖内置渠道？",
-				`「${providerId}」与内置 provider ID 同名。保存后会覆盖当前 models.yml 中的该渠道。继续？`,
+				`「${providerId}」与内置 provider ID 同名。保存后会覆盖当前 models.yml 中的该渠道。继续？\n\n取消/按 Esc 返回输入渠道 ID。`,
 			);
 			if (!ok) continue;
 		}
@@ -1422,114 +1586,269 @@ async function persistProvider(ctx: CommandContext, providerId: string, provider
 	return true;
 }
 
-async function addProviderFlow(ctx: CommandContext) {
-	const styleChoice = await promptProviderStyle(ctx);
-	if (!styleChoice) return;
-	const { style, api } = styleChoice;
+type AddFlowState = {
+	style?: ProviderStyle;
+	api?: ProviderApi;
+	endpoint?: { normalized: string; raw: string };
+	providerId?: string;
+	apiKeyMode?: ApiKeyMode;
+	apiKeyValue?: string;
+	modelMode?: "probe" | "manual";
+	models?: string[];
+};
 
-	const endpoint = await promptEndpoint(ctx, style, api);
-	if (!endpoint) return;
-	if (!(await confirmEndpointReuse(ctx, endpoint.normalized))) return;
+type AddFlowStep =
+	| "style"
+	| "endpoint"
+	| "providerId"
+	| "keyMode"
+	| "keyValue"
+	| "modelMode"
+	| "models"
+	| "confirm";
 
-	const providerId = await promptProviderId(ctx, endpoint.normalized);
-	if (!providerId) return;
-
-	const apiKey = await promptApiKey(ctx);
-	if (!apiKey) return;
-	if (apiKey.mode === "none") {
-		ctx.ui.notify(
-			style === "ollama"
-				? '未选择密钥：会在 models.yml 中自动写入 "ollama"。'
-				: '未选择密钥：会在 models.yml 中自动写入占位符 "dummy"。',
-			"info",
-		);
-	}
-
-	const modelIds = await collectModelIds(ctx, style, api, apiKey, endpoint.normalized, endpoint.raw);
-	if (!modelIds || modelIds.length === 0) return;
-
-	const providerConfig = buildProviderConfig(
-		style,
-		api,
-		endpoint.normalized,
-		apiKey,
-		dedupe(modelIds),
-		// New providers default to text+image, reasoning on (xhigh ceiling). Tune
-		// per model later via Edit provider → Edit a model.
-		{ reasoning: "xhigh", vision: true },
+async function promptModelMode(
+	ctx: CommandContext,
+	current?: "probe" | "manual",
+): Promise<"probe" | "manual" | BackSignal> {
+	const picked = await selectWithBack(
+		ctx,
+		"模型列表",
+		[
+			{ value: "probe", label: "自动探测 /models", description: "请求端点并列出可用模型", icon: "search" },
+			{ value: "manual", label: "手动输入", description: "逐个输入模型 ID", icon: "pen" },
+		],
+		{ initialIndex: current === "manual" ? 1 : 0 },
 	);
-
-	const styleLabel = style === "anthropic" ? "Anthropic 兼容" : style === "ollama" ? "Ollama 兼容" : "OpenAI 兼容";
-	const keyLabel =
-		apiKey.mode === "none"
-			? "无密钥（自动占位）"
-			: apiKey.mode === "env"
-				? `环境变量 $${apiKey.value ?? ""}`
-				: apiKey.mode === "shell"
-					? "命令读取"
-					: "直接保存在 models.yml";
-	const uniqueModels = dedupe(modelIds);
-	const summary = [
-		`渠道 ID：${providerId}`,
-		`协议：${styleLabel}`,
-		`地址：${endpoint.normalized}`,
-		`Key：${keyLabel}`,
-		`模型：${uniqueModels.length} 个`,
-		"",
-		`写入：${MODELS_JSON_PATH}`,
-		"注意：保存会重写该 YAML 文件，注释可能丢失。",
-	].join("\n");
-	if (!(await ctx.ui.confirm("确认保存渠道？", summary))) return;
-	if (!(await persistProvider(ctx, providerId, providerConfig))) return;
-
-	ctx.ui.notify(`已把渠道「${providerId}」保存到 ${MODELS_JSON_PATH}。`, "info");
-	ctx.ui.notify("打开 /model 即可选择新渠道的模型。", "info");
+	if (isBack(picked)) return BACK;
+	return picked as "probe" | "manual";
 }
 
-async function collectModelIds(
+async function collectManualModelsForAdd(
 	ctx: CommandContext,
-	style: ProviderStyle,
-	api: ProviderApi,
-	apiKey: { mode: ApiKeyMode; value?: string },
-	normalizedEndpoint: string,
-	trimmedEndpointInput: string,
-): Promise<string[] | null> {
-	if (api !== "openai-completions") {
-		return promptModelIdsOneByOne(ctx, style);
-	}
+	state: AddFlowState,
+): Promise<string[] | BackSignal> {
+	const ids = await promptModelIdsOneByOne(ctx, state.style!, {
+		allowBack: true,
+		initial: state.models,
+	});
+	return ids === null ? BACK : ids;
+}
 
-	const modelMode = await selectOne(ctx, "模型列表", [
-		{ value: "probe", label: "自动探测 /models", description: "请求端点并列出可用模型", icon: "search" },
-		{ value: "manual", label: "手动输入", description: "逐个输入模型 ID", icon: "pen" },
-	]);
-	if (!modelMode) return null;
-	if (modelMode !== "probe") {
-		return promptModelIdsOneByOne(ctx, style);
+async function collectModelsForAdd(
+	ctx: CommandContext,
+	state: AddFlowState,
+): Promise<string[] | BackSignal> {
+	if (state.api !== "openai-completions" || state.modelMode === "manual") {
+		return collectManualModelsForAdd(ctx, state);
 	}
 
 	try {
-		ctx.ui.notify(`正在探测 ${buildProbeUrl(normalizedEndpoint)} …`, "info");
-		const probedModels = await probeOpenAIModels(normalizedEndpoint, apiKey.mode, apiKey.value);
+		ctx.ui.notify(`正在探测 ${buildProbeUrl(state.endpoint!.normalized)} …`, "info");
+		const probedModels = await probeOpenAIModels(
+			state.endpoint!.normalized,
+			state.apiKeyMode ?? "none",
+			state.apiKeyValue,
+		);
 		if (probedModels.length === 0) {
 			ctx.ui.notify("探测成功，但端点没有返回模型；改为手动输入。", "warning");
-			return promptModelIdsOneByOne(ctx, style);
+			return collectManualModelsForAdd(ctx, state);
 		}
-		return pickMany(ctx, "选择模型", probedModels);
+		const picked = await pickMany(ctx, "选择模型", probedModels, {
+			initialSelected: state.models,
+		});
+		return picked ?? BACK;
 	} catch (error) {
-		const schemeHint = hasExplicitScheme(trimmedEndpointInput) ? "" : "\n\n未提供 http:// 或 https://。";
+		const schemeHint = hasExplicitScheme(state.endpoint!.raw) ? "" : "\n\n未提供 http:// 或 https://。";
 		ctx.ui.notify(
 			`自动探测失败：${error instanceof Error ? error.message : String(error)}。${schemeHint}\n\n改为手动输入。`,
 			"warning",
 		);
-		return promptModelIdsOneByOne(ctx, style);
+		return collectManualModelsForAdd(ctx, state);
 	}
 }
 
-export default async function betterCustomWizard(pi: ExtensionAPI) {
-	pi.registerCommand("better-custom", {
-		description: "中文交互式添加/编辑/删除自定义模型渠道（baseUrl + Key）",
-		handler: async (_args, ctx) => {
-			const action = await selectOne(ctx, "自定义模型渠道", [
+async function addProviderFlow(ctx: CommandContext): Promise<"done" | "back"> {
+	ctx.ui.notify("向导支持回退：按 Esc 返回上一步；选择菜单底部也有「← 返回上一步」。", "info");
+	const state: AddFlowState = {};
+	let step: AddFlowStep = "style";
+
+	while (true) {
+		if (step === "style") {
+			const styleChoice = await promptProviderStyle(ctx);
+			if (isBack(styleChoice)) return "back";
+			if (state.style && state.style !== styleChoice.style) {
+				state.endpoint = undefined;
+				state.providerId = undefined;
+				state.apiKeyMode = undefined;
+				state.apiKeyValue = undefined;
+				state.modelMode = undefined;
+				state.models = undefined;
+			}
+			state.style = styleChoice.style;
+			state.api = styleChoice.api;
+			step = "endpoint";
+			continue;
+		}
+
+		if (step === "endpoint") {
+			const endpoint = await promptEndpoint(ctx, state.style!, state.api!, state.endpoint?.raw);
+			if (isBack(endpoint)) {
+				step = "style";
+				continue;
+			}
+			state.endpoint = endpoint;
+			const reuse = await confirmEndpointReuse(ctx, endpoint.normalized);
+			if (isBack(reuse)) {
+				step = "endpoint";
+				continue;
+			}
+			step = "providerId";
+			continue;
+		}
+
+		if (step === "providerId") {
+			const providerId = await promptProviderId(ctx, state.endpoint!.normalized, state.providerId);
+			if (isBack(providerId)) {
+				step = "endpoint";
+				continue;
+			}
+			state.providerId = providerId;
+			step = "keyMode";
+			continue;
+		}
+
+		if (step === "keyMode") {
+			const mode = await promptApiKeyMode(ctx, state.apiKeyMode);
+			if (isBack(mode)) {
+				step = "providerId";
+				continue;
+			}
+			if (mode !== state.apiKeyMode) state.apiKeyValue = undefined;
+			state.apiKeyMode = mode;
+			if (mode === "none") {
+				state.apiKeyValue = undefined;
+				ctx.ui.notify(
+					state.style === "ollama"
+						? '未选择密钥：会在 models.yml 中自动写入 "ollama"。'
+						: '未选择密钥：会在 models.yml 中自动写入占位符 "dummy"。',
+					"info",
+				);
+				step = "modelMode";
+			} else {
+				step = "keyValue";
+			}
+			continue;
+		}
+
+		if (step === "keyValue") {
+			const mode = state.apiKeyMode;
+			if (!mode || mode === "none") {
+				step = "keyMode";
+				continue;
+			}
+			const value = await promptApiKeyValue(ctx, mode, state.apiKeyValue);
+			if (isBack(value)) {
+				step = "keyMode";
+				continue;
+			}
+			state.apiKeyValue = value;
+			step = "modelMode";
+			continue;
+		}
+
+		if (step === "modelMode") {
+			if (state.api !== "openai-completions") {
+				state.modelMode = "manual";
+				step = "models";
+				continue;
+			}
+			const mode = await promptModelMode(ctx, state.modelMode);
+			if (isBack(mode)) {
+				step = state.apiKeyMode && state.apiKeyMode !== "none" ? "keyValue" : "keyMode";
+				continue;
+			}
+			if (mode !== state.modelMode) state.models = undefined;
+			state.modelMode = mode;
+			step = "models";
+			continue;
+		}
+
+		if (step === "models") {
+			const models = await collectModelsForAdd(ctx, state);
+			if (isBack(models)) {
+				step =
+					state.api === "openai-completions"
+						? "modelMode"
+						: state.apiKeyMode && state.apiKeyMode !== "none"
+							? "keyValue"
+							: "keyMode";
+				continue;
+			}
+			if (models.length === 0) {
+				step = state.api === "openai-completions" ? "modelMode" : "keyMode";
+				continue;
+			}
+			state.models = models;
+			step = "confirm";
+			continue;
+		}
+
+		// confirm
+		const apiKey = { mode: state.apiKeyMode ?? "none", value: state.apiKeyValue };
+		const providerConfig = buildProviderConfig(
+			state.style!,
+			state.api!,
+			state.endpoint!.normalized,
+			apiKey,
+			dedupe(state.models ?? []),
+			// New providers default to text+image, reasoning on (xhigh ceiling). Tune
+			// per model later via Edit provider → Edit a model.
+			{ reasoning: "xhigh", vision: true },
+		);
+
+		const styleLabel =
+			state.style === "anthropic" ? "Anthropic 兼容" : state.style === "ollama" ? "Ollama 兼容" : "OpenAI 兼容";
+		const keyLabel =
+			apiKey.mode === "none"
+				? "无密钥（自动占位）"
+				: apiKey.mode === "env"
+					? `环境变量 $${apiKey.value ?? ""}`
+					: apiKey.mode === "shell"
+						? "命令读取"
+						: "直接保存在 models.yml";
+		const uniqueModels = dedupe(state.models ?? []);
+		const summary = [
+			`渠道 ID：${state.providerId}`,
+			`协议：${styleLabel}`,
+			`地址：${state.endpoint!.normalized}`,
+			`Key：${keyLabel}`,
+			`模型：${uniqueModels.length} 个`,
+			"",
+			`写入：${MODELS_JSON_PATH}`,
+			"注意：保存会重写该 YAML 文件，注释可能丢失。",
+			"",
+			"取消/按 Esc 返回上一步。",
+		].join("\n");
+		const confirmed = await ctx.ui.confirm("确认保存渠道？", summary);
+		if (!confirmed) {
+			step = "models";
+			continue;
+		}
+		if (!(await persistProvider(ctx, state.providerId!, providerConfig))) return "done";
+
+		ctx.ui.notify(`已把渠道「${state.providerId}」保存到 ${MODELS_JSON_PATH}。`, "info");
+		ctx.ui.notify("打开 /model 即可选择新渠道的模型。", "info");
+		return "done";
+	}
+}
+
+async function mainMenu(ctx: CommandContext) {
+	while (true) {
+		const action = await selectOne(
+			ctx,
+			"自定义模型渠道",
+			[
 				{
 					value: "add",
 					label: "添加渠道",
@@ -1548,17 +1867,29 @@ export default async function betterCustomWizard(pi: ExtensionAPI) {
 					description: "从 models.yml 中移除渠道",
 					icon: "trash",
 				},
-			]);
-			if (!action) return;
-			if (action === "edit") {
-				await editProviderFlow(ctx);
-				return;
-			}
-			if (action === "delete") {
-				await deleteProviderFlow(ctx);
-				return;
-			}
-			await addProviderFlow(ctx);
+			],
+			{ helpText: "↑↓ 选择 · 回车确认 · Esc 退出" },
+		);
+		if (!action) return;
+		if (action === "edit") {
+			await editProviderFlow(ctx);
+			continue;
+		}
+		if (action === "delete") {
+			await deleteProviderFlow(ctx);
+			continue;
+		}
+		const result = await addProviderFlow(ctx);
+		if (result === "back") continue;
+		return;
+	}
+}
+
+export default async function betterCustomWizard(pi: ExtensionAPI) {
+	pi.registerCommand("better-custom", {
+		description: "中文交互式添加/编辑/删除自定义模型渠道（baseUrl + Key）",
+		handler: async (_args, ctx) => {
+			await mainMenu(ctx);
 		},
 	});
 }

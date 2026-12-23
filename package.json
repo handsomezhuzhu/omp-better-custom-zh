@@ -1,6 +1,6 @@
 {
   "name": "better-custom-zh",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Oh My Pi（omp）中文自定义模型渠道向导：交互式填写 baseUrl 与 Key，自动探测模型，并针对 Tern 原生界面优化。",
   "type": "module",
   "keywords": [
