@@ -36,6 +36,7 @@ type SelectItem = {
 	suffix?: string;
 	description?: string;
 	searchText?: string;
+	icon?: string;
 };
 
 type CommandContext = Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1];
@@ -47,14 +48,6 @@ const MODELS_JSON_PATH = (IS_OMP ? ["models.yml", "models.yaml", "models.json"] 
 	.map((name) => join(AGENT_DIR, name))
 	.find(existsSync) ?? join(AGENT_DIR, IS_OMP ? "models.yml" : "models.json");
 const IS_YAML_CONFIG = /\.ya?ml$/i.test(MODELS_JSON_PATH);
-type PickerKey = { id?: string; text?: string };
-let readKey: (data: string) => PickerKey;
-let truncateToWidth: (text: string, width: number) => string;
-
-function plainInput(data: string): string | undefined {
-	const text = data.replace(/^\x1b\[200~|\x1b\[201~$/g, "");
-	return /[\x00-\x1f\x7f-\x9f]/.test(text) ? undefined : text;
-}
 
 const BUILTIN_PROVIDER_IDS = new Set([
 	"anthropic",
@@ -224,7 +217,7 @@ async function probeOpenAIModels(baseUrl: string, apiKeyMode: ApiKeyMode, apiKey
 	const response = await fetch(buildProbeUrl(baseUrl), { headers });
 	if (!response.ok) {
 		const body = await response.text().catch(() => "");
-		throw new Error(`Probe failed (${response.status} ${response.statusText})${body ? `: ${body.slice(0, 200)}` : ""}`);
+		throw new Error(`探测失败（${response.status} ${response.statusText}）${body ? `：${body.slice(0, 200)}` : ""}`);
 	}
 
 	const json = (await response.json()) as any;
@@ -242,6 +235,18 @@ function normalizeSelectItems(items: Array<string | SelectItem>): SelectItem[] {
 	return items.map((item) => (typeof item === "string" ? { value: item, label: item } : item));
 }
 
+function selectItemDescription(item: SelectItem): string | undefined {
+  const parts = [item.suffix?.replace(/^ • /, ""), item.description].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function uniqueOptionLabel(label: string, used: Set<string>): string {
+  if (!used.has(label)) return label;
+  let index = 2;
+  while (used.has(`${label} (${index})`)) index++;
+  return `${label} (${index})`;
+}
+
 async function selectOne(
 	ctx: CommandContext,
 	title: string,
@@ -251,278 +256,140 @@ async function selectOne(
 	const normalizedItems = normalizeSelectItems(items);
 	if (normalizedItems.length === 0) return null;
 
-	return await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
-		let cursor = Math.max(0, Math.min(options?.initialIndex ?? 0, normalizedItems.length - 1));
-		let query = "";
-		let cachedLines: string[] | undefined;
-		let cachedWidth: number | undefined;
-		const maxVisible = 12;
-
-		function getVisibleItems() {
-			const lowerQuery = query.trim().toLowerCase();
-			if (!lowerQuery) return normalizedItems;
-			return normalizedItems.filter((item) => {
-				const haystack = `${item.label} ${item.suffix ?? ""} ${item.description ?? ""} ${item.searchText ?? ""}`.toLowerCase();
-				return haystack.includes(lowerQuery);
-			});
-		}
-
-		function refresh() {
-			const visibleItems = getVisibleItems();
-			if (visibleItems.length === 0) cursor = 0;
-			else if (cursor >= visibleItems.length) cursor = visibleItems.length - 1;
-			cachedLines = undefined;
-			tui.requestRender();
-		}
-
+	// Tern draws these natively: a searchable picker with icons, descriptions
+	// and the session's own theme. No hand-drawn rows, so it also fits narrow
+	// terminals and mobile clients without clipping.
+	const valueByLabel = new Map<string, string>();
+	const usedLabels = new Set<string>();
+	const nativeOptions = normalizedItems.map((item) => {
+		const label = uniqueOptionLabel(item.label, usedLabels);
+		usedLabels.add(label);
+		valueByLabel.set(label, item.value);
 		return {
-			render(width: number) {
-				if (cachedLines && cachedWidth === width) return cachedLines;
-				cachedWidth = width;
-
-				const visibleItems = getVisibleItems();
-				const safeWidth = Math.max(1, width);
-				const lines: string[] = [];
-				const add = (line = "") => lines.push(truncateToWidth(line, safeWidth));
-				const border = theme.fg("accent", "─".repeat(safeWidth));
-
-				add(border);
-				add(` ${theme.fg("accent", theme.bold(title))}`);
-				add(` ${theme.fg("text", `Search: ${query || "-"}`)}`);
-				add();
-
-				if (visibleItems.length === 0) {
-					add(theme.fg("warning", " No matches."));
-				} else {
-					const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, visibleItems.length - maxVisible)));
-					const end = Math.min(visibleItems.length, start + maxVisible);
-
-					for (let i = start; i < end; i++) {
-						const item = visibleItems[i];
-						const active = i === cursor;
-						const prefix = active ? theme.fg("accent", "> ") : "  ";
-						const label = active ? theme.fg("accent", item.label) : theme.fg("text", item.label);
-						const suffix = item.suffix ? theme.fg("dim", item.suffix) : "";
-						add(`${prefix}${label}${suffix}`);
-						if (item.description) {
-							for (const line of item.description.split("\n")) {
-								add(`   ${theme.fg("muted", line)}`);
-							}
-						}
-					}
-
-					if (visibleItems.length > maxVisible) {
-						add();
-						add(theme.fg("dim", ` ${start + 1}-${end} of ${visibleItems.length}`));
-					}
-				}
-
-				add();
-				add(theme.fg("dim", " Type to search • ↑↓ move (wraps) • enter confirm • backspace delete • esc cancel"));
-				add(border);
-
-				cachedLines = lines;
-				return lines;
-			},
-			invalidate() {
-				cachedLines = undefined;
-			},
-			handleInput(data: string) {
-				const visibleItems = getVisibleItems();
-				const key = readKey(data);
-				if (key.id === "up") {
-					if (visibleItems.length === 0) return;
-					cursor = cursor === 0 ? visibleItems.length - 1 : cursor - 1;
-					refresh();
-					return;
-				}
-				if (key.id === "down") {
-					if (visibleItems.length === 0) return;
-					cursor = cursor === visibleItems.length - 1 ? 0 : cursor + 1;
-					refresh();
-					return;
-				}
-				if (key.id === "enter") {
-					const item = visibleItems[cursor];
-					done(item?.value ?? null);
-					return;
-				}
-				if (key.id === "escape") {
-					done(null);
-					return;
-				}
-				if (key.id === "backspace") {
-					if (query.length > 0) {
-						query = query.slice(0, -1);
-						refresh();
-					}
-					return;
-				}
-				if (key.text) {
-					query += key.text;
-					cursor = 0;
-					refresh();
-				}
-			},
+			label,
+			...(selectItemDescription(item) ? { description: selectItemDescription(item) } : {}),
+			...(item.icon ? { icon: item.icon } : {}),
 		};
 	});
+
+	const picked = await ctx.ui.select(title, nativeOptions, {
+		initialIndex: options?.initialIndex,
+	});
+	if (!picked) return null;
+	return valueByLabel.get(picked) ?? null;
 }
 
-async function pickMany(
-	ctx: CommandContext,
-	title: string,
-	items: ProbeItem[],
-): Promise<string[] | null> {
-	return await ctx.ui.custom<string[] | null>((tui, theme, _kb, done) => {
-		let cursor = 0;
-		let query = "";
-		const selected = new Set<string>();
-		let cachedLines: string[] | undefined;
-		let cachedWidth: number | undefined;
-		const maxVisible = 12;
+async function pickMany(ctx: CommandContext, title: string, items: ProbeItem[]): Promise<string[] | null> {
+	if (items.length === 0) return [];
 
-		function getVisibleItems() {
-			const lowerQuery = query.trim().toLowerCase();
-			if (!lowerQuery) return items;
-			return items.filter((item) => {
-				const haystack = `${item.label} ${item.value} ${item.description ?? ""}`.toLowerCase();
-				return haystack.includes(lowerQuery);
-			});
-		}
-
-		function refresh() {
-			const visibleItems = getVisibleItems();
-			if (visibleItems.length === 0) cursor = 0;
-			else if (cursor >= visibleItems.length) cursor = visibleItems.length - 1;
-			cachedLines = undefined;
-			tui.requestRender();
-		}
-
+	const valueByLabel = new Map<string, string>();
+	const usedLabels = new Set<string>();
+	const dialogOptions = items.map((item) => {
+		const label = uniqueOptionLabel(item.label, usedLabels);
+		usedLabels.add(label);
+		valueByLabel.set(label, item.value);
 		return {
-			render(width: number) {
-				if (cachedLines && cachedWidth === width) return cachedLines;
-				cachedWidth = width;
-
-				const visibleItems = getVisibleItems();
-				const safeWidth = Math.max(1, width);
-				const lines: string[] = [];
-				const add = (line = "") => lines.push(truncateToWidth(line, safeWidth));
-				const border = theme.fg("accent", "─".repeat(safeWidth));
-
-				add(border);
-				add(` ${theme.fg("accent", theme.bold(title))}`);
-				add(` ${theme.fg("text", `Search: ${query || "-"}`)}`);
-				add(` ${theme.fg("muted", `${selected.size} selected • ${visibleItems.length}/${items.length} shown`)}`);
-				add();
-
-				if (visibleItems.length === 0) {
-					add(theme.fg("warning", " No matching models."));
-				} else {
-					const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, visibleItems.length - maxVisible)));
-					const end = Math.min(visibleItems.length, start + maxVisible);
-
-					for (let i = start; i < end; i++) {
-						const item = visibleItems[i];
-						const active = i === cursor;
-						const checked = selected.has(item.value);
-						const prefix = active ? theme.fg("accent", "> ") : "  ";
-						const box = checked ? theme.fg("success", "[x]") : theme.fg("muted", "[ ]");
-						const label = active ? theme.fg("accent", item.label) : theme.fg("text", item.label);
-						add(`${prefix}${box} ${label}`);
-						if (item.description) {
-							add(`     ${theme.fg("muted", item.description)}`);
-						}
-					}
-
-					if (visibleItems.length > maxVisible) {
-						add();
-						add(theme.fg("dim", ` ${start + 1}-${end} of ${visibleItems.length}`));
-					}
-				}
-
-				add();
-				add(theme.fg("dim", " Type to search • ↑↓ move (wraps) • space toggle • ctrl+a toggle all • enter confirm • backspace delete • esc cancel"));
-				if (selected.size === 0) {
-					add(theme.fg("warning", " Select at least one model before confirming."));
-				}
-				add(border);
-
-				cachedLines = lines;
-				return lines;
-			},
-			invalidate() {
-				cachedLines = undefined;
-			},
-			handleInput(data: string) {
-				const visibleItems = getVisibleItems();
-				const key = readKey(data);
-				if (key.id === "up") {
-					if (visibleItems.length === 0) return;
-					cursor = cursor === 0 ? visibleItems.length - 1 : cursor - 1;
-					refresh();
-					return;
-				}
-				if (key.id === "down") {
-					if (visibleItems.length === 0) return;
-					cursor = cursor === visibleItems.length - 1 ? 0 : cursor + 1;
-					refresh();
-					return;
-				}
-				if (key.id === "ctrl+a") {
-					// Toggle every model in the current visible set (search-filtered):
-					// any unselected visible model -> select all visible; else clear all visible.
-					const anyUnselected = visibleItems.some((item) => !selected.has(item.value));
-					for (const item of visibleItems) {
-						if (anyUnselected) selected.add(item.value);
-						else selected.delete(item.value);
-					}
-					refresh();
-					return;
-				}
-				if (key.id === "space") {
-					const value = visibleItems[cursor]?.value;
-					if (!value) return;
-					if (selected.has(value)) selected.delete(value);
-					else selected.add(value);
-					refresh();
-					return;
-				}
-				if (key.id === "enter") {
-					if (selected.size > 0) done(Array.from(selected));
-					return;
-				}
-				if (key.id === "escape") {
-					done(null);
-					return;
-				}
-				if (key.id === "backspace") {
-					if (query.length > 0) {
-						query = query.slice(0, -1);
-						refresh();
-					}
-					return;
-				}
-				if (key.text) {
-					query += key.text;
-					cursor = 0;
-					refresh();
-				}
-			},
+			label,
+			...(item.description ? { description: item.description } : {}),
 		};
 	});
+
+	// Tern's ask dialog is the native multi-select: checkboxes, search,
+	// descriptions and the session theme. Hosts without it fall back to the
+	// checkbox select loop below.
+	if (ctx.ui.askDialog) {
+		const result = await ctx.ui.askDialog([
+			{
+				id: "models",
+				header: "选择模型",
+				question: title,
+				options: dialogOptions,
+				multi: true,
+			},
+		]);
+		if (!result || result.kind !== "submit") return null;
+		const selected = result.results[0]?.selectedOptions ?? [];
+		const values = selected
+			.map((label) => valueByLabel.get(label))
+			.filter((value): value is string => Boolean(value));
+		return values.length > 0 ? values : null;
+	}
+
+	const selected = new Set<string>();
+	while (true) {
+		const options = dialogOptions.map((option) => ({ ...option }));
+		options.push({
+			label: "✔ 完成选择",
+			description: selected.size > 0 ? `已选 ${selected.size} 个` : "至少选择一个模型",
+		});
+		const picked = await ctx.ui.select(title, options, {
+			selectionMarker: "checkbox",
+			checkedIndices: items.map((item, index) => (selected.has(item.value) ? index : -1)).filter((index) => index >= 0),
+			markableCount: items.length,
+			helpText: "空格勾选 · 回车确认 · Esc 取消",
+		});
+		if (!picked) return null;
+		if (picked === "✔ 完成选择") {
+			if (selected.size === 0) {
+				ctx.ui.notify("请至少选择一个模型。", "warning");
+				continue;
+			}
+			return items.filter((item) => selected.has(item.value)).map((item) => item.value);
+		}
+		const value = valueByLabel.get(picked);
+		if (!value) continue;
+		if (selected.has(value)) selected.delete(value);
+		else selected.add(value);
+	}
 }
 
 async function promptApiKey(
 	ctx: CommandContext,
 ): Promise<{ mode: ApiKeyMode; value?: string } | null> {
-	const choice = await selectOne(ctx, "API key", [
-		{ value: "literal", label: "API key", description: "Stored verbatim in the active models config" },
-		{ value: "none", label: "None", description: "No key; a placeholder is written so the provider still loads" },
+	const choice = await selectOne(ctx, "API Key 来源", [
+		{
+			value: "literal",
+			label: "直接保存 Key",
+			description: "写入 models.yml，明文保存；适合本机测试",
+			icon: "key",
+		},
+		{
+			value: "env",
+			label: "环境变量",
+			description: "只写入 $变量名，运行时从环境读取，不落明文",
+			icon: "terminal",
+		},
+		{
+			value: "shell",
+			label: "命令读取",
+			description: "写入 !命令，运行时执行并用 stdout 作为 Key",
+			icon: "terminal",
+		},
+		{
+			value: "none",
+			label: "无密钥",
+			description: "本地或免鉴权端点；写入占位符以便 provider 正常加载",
+			icon: "x-circle",
+		},
 	]);
 	if (!choice) return null;
 	if (choice === "none") return { mode: "none" };
 
-	const value = await ctx.ui.input("API key", "saved directly in the active models config");
+	if (choice === "env") {
+		const value = await ctx.ui.input("环境变量名", "例如 OPENAI_API_KEY 或 RELAY_KEY");
+		if (value === undefined) return null;
+		const trimmed = value.trim().replace(/^\$/, "");
+		return trimmed ? { mode: "env", value: trimmed } : { mode: "none" };
+	}
+
+	if (choice === "shell") {
+		const value = await ctx.ui.input("获取 Key 的命令", "例如 op read op://dev/relay/api-key");
+		if (value === undefined) return null;
+		const trimmed = value.trim().replace(/^!/, "");
+		return trimmed ? { mode: "shell", value: trimmed } : { mode: "none" };
+	}
+
+	const value = await ctx.ui.input("API Key", "粘贴 Key；仅保存在本机 models.yml", { secret: true });
 	if (value === undefined) return null;
 	const trimmed = value.trim();
 	if (!trimmed) return { mode: "none" };
@@ -530,9 +397,9 @@ async function promptApiKey(
 }
 
 function reasoningLabel(level: ReasoningCeiling): string {
-	if (level === "off") return "Off - no reasoning";
-	if (level === "xhigh") return "xhigh - maximum (only if the model supports it)";
-	return `${level} - cap reasoning at ${level}`;
+	if (level === "off") return "关闭推理";
+	if (level === "xhigh") return "xhigh · 最高（仅模型支持时）";
+	return `${level} · 最高到 ${level}`;
 }
 
 // Prompts for a reasoning ceiling. Returns null if cancelled.
@@ -540,9 +407,10 @@ async function promptReasoning(ctx: CommandContext, current?: ReasoningCeiling):
 	const items: SelectItem[] = REASONING_LEVELS.map((level) => ({
 		value: level,
 		label: reasoningLabel(level),
+		icon: level === "off" ? "x-circle" : "sparkle",
 	}));
 	const initialIndex = current ? REASONING_LEVELS.indexOf(current) : 0;
-	const choice = await selectOne(ctx, "Reasoning", items, { initialIndex: Math.max(0, initialIndex) });
+	const choice = await selectOne(ctx, "思考强度", items, { initialIndex: Math.max(0, initialIndex) });
 	return (choice as ReasoningCeiling | null) ?? null;
 }
 
@@ -550,8 +418,8 @@ async function promptReasoning(ctx: CommandContext, current?: ReasoningCeiling):
 // (e.g. "max"). Offer an optional override for the provider-facing string.
 async function promptXhighProviderString(ctx: CommandContext, current?: string): Promise<string | undefined> {
 	const value = await ctx.ui.input(
-		"xhigh provider value (blank = xhigh)",
-		current && current !== "xhigh" ? `current: ${current}` : 'e.g. max (leave blank to send "xhigh")',
+		"xhigh 在请求里的取值（留空 = xhigh）",
+		current && current !== "xhigh" ? `当前：${current}` : '例如 max；留空则发送 "xhigh"',
 	);
 	if (value === undefined) return undefined;
 	const trimmed = value.trim();
@@ -559,10 +427,15 @@ async function promptXhighProviderString(ctx: CommandContext, current?: string):
 }
 
 async function promptVision(ctx: CommandContext, current?: boolean): Promise<boolean | null> {
-	const choice = await selectOne(ctx, "Image input (vision)", [
-		{ value: "yes", label: "Yes - send text + images", description: "Sets input: [text, image]" },
-		{ value: "no", label: "No - text only", description: "Sets input: [text]" },
-	], { initialIndex: current === false ? 1 : 0 });
+	const choice = await selectOne(
+		ctx,
+		"图片输入（视觉）",
+		[
+			{ value: "yes", label: "开启 · 文本 + 图片", description: "写入 input: [text, image]", icon: "eye" },
+			{ value: "no", label: "关闭 · 仅文本", description: "写入 input: [text]", icon: "eye-off" },
+		],
+		{ initialIndex: current === false ? 1 : 0 },
+	);
 	if (!choice) return null;
 	return choice === "yes";
 }
@@ -573,15 +446,15 @@ async function promptVision(ctx: CommandContext, current?: boolean): Promise<boo
 //   null    -> cancelled, leave unchanged
 async function promptContextWindow(ctx: CommandContext, current?: number): Promise<number | null> {
 	const value = await ctx.ui.input(
-		"Context window (tokens)",
-		current ? `current: ${current} (blank = keep, 0 = clear)` : "e.g. 128000 (blank = unset)",
+		"上下文窗口（tokens）",
+		current ? `当前 ${current}；留空 = 不变，0 = 清除` : "例如 128000；留空 = 不设置",
 	);
 	if (value === undefined) return null;
 	const trimmed = value.trim();
 	if (!trimmed) return null;
 	const parsed = Number.parseInt(trimmed.replace(/[_,]/g, ""), 10);
 	if (!Number.isFinite(parsed) || parsed < 0) {
-		ctx.ui.notify("Enter a whole number of tokens (0 to clear).", "warning");
+		ctx.ui.notify("请输入整数 token 数（0 表示清除）。", "warning");
 		return null;
 	}
 	return parsed;
@@ -591,15 +464,15 @@ async function promptContextWindow(ctx: CommandContext, current?: number): Promi
 // number to set, 0 to clear, null to leave unchanged.
 async function promptMaxTokens(ctx: CommandContext, current?: number): Promise<number | null> {
 	const value = await ctx.ui.input(
-		"Max output tokens",
-		current ? `current: ${current} (blank = keep, 0 = clear)` : "e.g. 8192 (blank = unset)",
+		"最大输出 tokens",
+		current ? `当前 ${current}；留空 = 不变，0 = 清除` : "例如 8192；留空 = 不设置",
 	);
 	if (value === undefined) return null;
 	const trimmed = value.trim();
 	if (!trimmed) return null;
 	const parsed = Number.parseInt(trimmed.replace(/[_,]/g, ""), 10);
 	if (!Number.isFinite(parsed) || parsed < 0) {
-		ctx.ui.notify("Enter a whole number of tokens (0 to clear).", "warning");
+		ctx.ui.notify("请输入整数 token 数（0 表示清除）。", "warning");
 		return null;
 	}
 	return parsed;
@@ -642,30 +515,33 @@ async function promptModelIdsOneByOne(
 	const modelIds: string[] = [];
 	const firstPlaceholder =
 		style === "anthropic"
-			? "e.g. claude-sonnet-4-5 (blank to finish)"
+			? "例如 claude-sonnet-4-5；留空结束"
 			: style === "ollama"
-				? "e.g. llama3.1:8b or qwen2.5-coder:7b (blank to finish)"
-				: "e.g. gpt-4o-mini or qwen/qwen3-coder (blank to finish)";
+				? "例如 llama3.1:8b 或 qwen2.5-coder:7b；留空结束"
+				: "例如 gpt-4o-mini 或 qwen/qwen3-coder；留空结束";
 	const nextPlaceholder =
 		style === "anthropic"
-			? "another Anthropic-style model id (blank to finish)"
+			? "继续输入 Anthropic 风格模型 ID；留空结束"
 			: style === "ollama"
-				? "another Ollama model id (blank to finish)"
-				: "another OpenAI-style model id (blank to finish)";
+				? "继续输入 Ollama 模型 ID；留空结束"
+				: "继续输入 OpenAI 风格模型 ID；留空结束";
 
 	while (true) {
-		const value = await ctx.ui.input(modelIds.length === 0 ? "Model id" : "Add another model id", modelIds.length === 0 ? firstPlaceholder : nextPlaceholder);
+		const value = await ctx.ui.input(
+			modelIds.length === 0 ? "模型 ID" : "继续添加模型 ID",
+			modelIds.length === 0 ? firstPlaceholder : nextPlaceholder,
+		);
 		if (value === undefined) return null;
 		const trimmed = value.trim();
 		if (!trimmed) {
 			if (modelIds.length === 0) {
-				ctx.ui.notify("Add at least one model.", "warning");
+				ctx.ui.notify("至少添加一个模型。", "warning");
 				continue;
 			}
 			return modelIds;
 		}
 		if (modelIds.includes(trimmed)) {
-			ctx.ui.notify(`Model already added: ${trimmed}`, "warning");
+			ctx.ui.notify(`模型已添加：${trimmed}`, "warning");
 			continue;
 		}
 		modelIds.push(trimmed);
@@ -745,16 +621,16 @@ function buildProviderConfig(
 
 function describeProvider(providerId: string, provider: any): string {
 	const modelCount = Array.isArray(provider?.models) ? provider.models.length : 0;
-	const endpoint = typeof provider?.baseUrl === "string" ? provider.baseUrl : "(no baseUrl)";
-	const api = typeof provider?.api === "string" ? provider.api : "(no api)";
-	return `${providerId}\n${api} • ${modelCount} model${modelCount === 1 ? "" : "s"}\n${endpoint}`;
+	const endpoint = typeof provider?.baseUrl === "string" ? provider.baseUrl : "（未设置 baseUrl）";
+	const api = typeof provider?.api === "string" ? provider.api : "（未设置 api）";
+	return `${providerId}\n协议：${api}\n模型：${modelCount} 个\n地址：${endpoint}`;
 }
 
 function describeProviderInline(providerId: string, provider: any): { label: string; suffix: string; searchText: string } {
 	const modelCount = Array.isArray(provider?.models) ? provider.models.length : 0;
-	const endpoint = typeof provider?.baseUrl === "string" ? provider.baseUrl : "(no baseUrl)";
-	const api = typeof provider?.api === "string" ? provider.api : "(no api)";
-	const suffix = ` • ${api} • ${endpoint} • ${modelCount} model${modelCount === 1 ? "" : "s"}`;
+	const endpoint = typeof provider?.baseUrl === "string" ? provider.baseUrl : "（未设置 baseUrl）";
+	const api = typeof provider?.api === "string" ? provider.api : "（未设置 api）";
+	const suffix = `${api} · ${modelCount} 个模型 · ${endpoint}`;
 	return {
 		label: providerId,
 		suffix,
@@ -773,16 +649,17 @@ function providerModelItems(provider: any): SelectItem[] {
 			if (model && typeof model === "object") {
 				if (model.reasoning === true) {
 					const opts = readModelOptions(model);
-					details.push(`reasoning:${opts.reasoning}`);
+					details.push(`思考:${opts.reasoning}`);
 				}
-				if (Array.isArray(model.input) && model.input.includes("image")) details.push("vision");
-				if (typeof model.contextWindow === "number") details.push(`context ${model.contextWindow}`);
-				if (typeof model.maxTokens === "number") details.push(`max ${model.maxTokens}`);
+				if (Array.isArray(model.input) && model.input.includes("image")) details.push("视觉");
+				if (typeof model.contextWindow === "number") details.push(`上下文 ${model.contextWindow}`);
+				if (typeof model.maxTokens === "number") details.push(`输出 ${model.maxTokens}`);
 			}
 
 			return {
 				value: id,
 				label: id,
+				icon: "sparkle",
 				suffix: details.length > 0 ? ` • ${details.join(" • ")}` : "",
 				searchText: `${id} ${details.join(" ")}`,
 			};
@@ -816,25 +693,26 @@ async function editProviderFlow(ctx: CommandContext) {
 		try {
 			config = loadModelsConfig();
 		} catch (error) {
-			ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 
 		config.providers ||= {};
 		const providerIds = Object.keys(config.providers).sort((a, b) => a.localeCompare(b));
 		if (providerIds.length === 0) {
-			ctx.ui.notify(`No providers found in ${MODELS_JSON_PATH}`, "warning");
+			ctx.ui.notify(`${MODELS_JSON_PATH} 中还没有任何渠道。`, "warning");
 			return;
 		}
 
 		const choice = await selectOne(
 			ctx,
-			"Edit provider",
+			"选择要编辑的渠道",
 			providerIds.map((providerId) => {
 				const inline = describeProviderInline(providerId, config.providers?.[providerId]);
 				return {
 					value: providerId,
 					label: inline.label,
+					icon: "server",
 					suffix: inline.suffix,
 					searchText: inline.searchText,
 				};
@@ -855,23 +733,48 @@ async function editSingleProvider(ctx: CommandContext, providerId: string) {
 		try {
 			config = loadModelsConfig();
 		} catch (error) {
-			ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 		const provider = config.providers?.[providerId];
 		if (!provider) {
-			ctx.ui.notify(`Provider "${providerId}" no longer exists.`, "warning");
+			ctx.ui.notify(`渠道「${providerId}」已不存在。`, "warning");
 			return;
 		}
 
 		const modelCount = Array.isArray(provider.models) ? provider.models.length : 0;
-		const action = await selectOne(ctx, `Edit ${providerId}`, [
-			{ value: "probe", label: "Re-probe for new models", description: "Query /models again and add ones not already configured" },
-			{ value: "context", label: "Set context window (all models)", description: `Apply one contextWindow to all ${modelCount} model${modelCount === 1 ? "" : "s"}` },
-			{ value: "models", label: "Edit per model", description: `${modelCount} model${modelCount === 1 ? "" : "s"} — reasoning, vision, context, max tokens, headers, delete` },
-			{ value: "add", label: "Add models manually", description: "Type model ids to add" },
-			{ value: "rename", label: "Rename provider", description: "Change the provider name in the models config" },
-			{ value: "back", label: "Back", description: "Return to the provider list" },
+		const action = await selectOne(ctx, `编辑渠道：${providerId}`, [
+			{
+				value: "probe",
+				label: "重新探测新模型",
+				description: "再次请求 /models，只添加尚未配置的模型",
+				icon: "repeat",
+			},
+			{
+				value: "context",
+				label: "批量设置上下文窗口",
+				description: `给全部 ${modelCount} 个模型写入同一个 contextWindow`,
+				icon: "layers",
+			},
+			{
+				value: "models",
+				label: "逐个编辑模型",
+				description: `${modelCount} 个模型：思考强度、视觉、上下文、输出上限、请求头、删除`,
+				icon: "list",
+			},
+			{
+				value: "add",
+				label: "手动添加模型",
+				description: "逐个输入要添加的模型 ID",
+				icon: "plus",
+			},
+			{
+				value: "rename",
+				label: "重命名渠道",
+				description: "修改 models.yml 中的 provider 名称",
+				icon: "pen",
+			},
+			{ value: "back", label: "返回", description: "回到渠道列表", icon: "back" },
 		]);
 		if (!action || action === "back") return;
 
@@ -900,30 +803,30 @@ async function renameProvider(ctx: CommandContext, providerId: string): Promise<
 	try {
 		config = loadModelsConfig();
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return null;
 	}
 	config.providers ||= {};
 	if (!config.providers[providerId]) {
-		ctx.ui.notify(`Provider "${providerId}" no longer exists.`, "warning");
+		ctx.ui.notify(`渠道「${providerId}」已不存在。`, "warning");
 		return null;
 	}
 
-	const input = await ctx.ui.input("Rename provider", `current: ${providerId}`);
+	const input = await ctx.ui.input("重命名渠道", `当前：${providerId}`);
 	if (input === undefined) return null;
 	// Slugify so names stay consistent with the Add flow.
 	const newId = slugify(input.trim());
 	if (!newId || newId === providerId) return null;
 
 	if (config.providers[newId]) {
-		ctx.ui.notify(`Provider "${newId}" already exists. Choose a different name.`, "warning");
+		ctx.ui.notify(`渠道「${newId}」已存在，请换一个名字。`, "warning");
 		return null;
 	}
 
 	if (BUILTIN_PROVIDER_IDS.has(newId)) {
 		const ok = await ctx.ui.confirm(
-			"Override built-in provider?",
-			`"${newId}" matches a built-in provider id. Saving this will override that provider in the active models config. Continue?`,
+			"覆盖内置渠道？",
+			`「${newId}」与内置 provider ID 同名。保存后会覆盖当前 models.yml 中的该渠道。继续？`,
 		);
 		if (!ok) return null;
 	}
@@ -939,11 +842,11 @@ async function renameProvider(ctx: CommandContext, providerId: string): Promise<
 	try {
 		saveModelsConfig(config);
 	} catch (error) {
-		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`写入 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return null;
 	}
 
-	ctx.ui.notify(`Renamed "${providerId}" → "${newId}".`, "info");
+	ctx.ui.notify(`已重命名：${providerId} → ${newId}`, "info");
 	return newId;
 }
 
@@ -954,12 +857,12 @@ async function setProviderContextWindow(ctx: CommandContext, providerId: string)
 	try {
 		provider = loadModelsConfig().providers?.[providerId];
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
 	const models = Array.isArray(provider?.models) ? provider.models : [];
 	if (models.length === 0) {
-		ctx.ui.notify(`Provider "${providerId}" has no models.`, "warning");
+		ctx.ui.notify(`渠道「${providerId}」还没有模型。`, "warning");
 		return;
 	}
 
@@ -984,8 +887,8 @@ async function setProviderContextWindow(ctx: CommandContext, providerId: string)
 	if (saved) {
 		ctx.ui.notify(
 			result === 0
-				? `Cleared context window on all ${models.length} model${models.length === 1 ? "" : "s"}.`
-				: `Set context window ${result} on all ${models.length} model${models.length === 1 ? "" : "s"}.`,
+				? `已清除全部 ${models.length} 个模型的上下文窗口。`
+				: `已把全部 ${models.length} 个模型的上下文窗口设为 ${result}。`,
 			"info",
 		);
 	}
@@ -1001,12 +904,12 @@ async function mutateProvider(
 	try {
 		config = loadModelsConfig();
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
 	const provider = config.providers?.[providerId];
 	if (!provider) {
-		ctx.ui.notify(`Provider "${providerId}" no longer exists.`, "warning");
+		ctx.ui.notify(`渠道「${providerId}」已不存在。`, "warning");
 		return false;
 	}
 
@@ -1016,7 +919,7 @@ async function mutateProvider(
 	try {
 		saveModelsConfig(config);
 	} catch (error) {
-		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`写入 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
 	return true;
@@ -1031,16 +934,16 @@ async function editProviderModels(ctx: CommandContext, providerId: string) {
 		try {
 			provider = loadModelsConfig().providers?.[providerId];
 		} catch (error) {
-			ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 		const modelItems = providerModelItems(provider);
 		if (modelItems.length === 0) {
-			ctx.ui.notify(`Provider "${providerId}" has no models.`, "warning");
+			ctx.ui.notify(`渠道「${providerId}」还没有模型。`, "warning");
 			return;
 		}
 
-		const choice = await selectOne(ctx, `Edit model in ${providerId}`, modelItems, {
+		const choice = await selectOne(ctx, `选择模型 · ${providerId}`, modelItems, {
 			initialIndex: Math.min(cursor, modelItems.length - 1),
 		});
 		if (!choice) return;
@@ -1059,28 +962,58 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 		try {
 			model = findModel(loadModelsConfig().providers?.[providerId], modelId);
 		} catch (error) {
-			ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return false;
 		}
 		if (!model) {
-			ctx.ui.notify(`Model "${modelId}" no longer exists.`, "warning");
+			ctx.ui.notify(`模型「${modelId}」已不存在。`, "warning");
 			return false;
 		}
 
 		const opts = readModelOptions(model);
-		const ctxWin = typeof model.contextWindow === "number" ? model.contextWindow : "unset";
-		const maxTok = typeof model.maxTokens === "number" ? model.maxTokens : "unset";
+		const ctxWin = typeof model.contextWindow === "number" ? model.contextWindow : "未设置";
+		const maxTok = typeof model.maxTokens === "number" ? model.maxTokens : "未设置";
 		const hasHeaders = model.headers && Object.keys(model.headers).length > 0;
-		const override = model.baseUrl || model.api ? "set" : "unset";
+		const override = model.baseUrl || model.api ? "已设置" : "未设置";
 
-		const field = await selectOne(ctx, `Edit ${modelId}`, [
-			{ value: "reasoning", label: "Reasoning", suffix: ` • ${opts.reasoning}`, description: "Set the reasoning ceiling (off → xhigh)" },
-			{ value: "vision", label: "Vision", suffix: ` • ${opts.vision ? "on" : "off"}`, description: "Toggle image input (text+image vs text-only)" },
-			{ value: "context", label: "Context window", suffix: ` • ${ctxWin}`, description: "Max context tokens for this model" },
-			{ value: "maxtokens", label: "Max output tokens", suffix: ` • ${maxTok}`, description: "Max tokens this model may generate" },
-			{ value: "override", label: "Headers / endpoint override", suffix: ` • ${hasHeaders ? "headers" : override}`, description: "Per-model HTTP headers and api/baseUrl override" },
-			{ value: "delete", label: "Delete this model", description: "Remove this model from the provider" },
-			{ value: "back", label: "Back", description: "Return to the model list" },
+		const field = await selectOne(ctx, `编辑模型：${modelId}`, [
+			{
+				value: "reasoning",
+				label: "思考强度",
+				suffix: ` • ${opts.reasoning}`,
+				description: "设置推理上限（off → xhigh）",
+				icon: "sparkle",
+			},
+			{
+				value: "vision",
+				label: "视觉输入",
+				suffix: ` • ${opts.vision ? "开" : "关"}`,
+				description: "文本 + 图片，或仅文本",
+				icon: "eye",
+			},
+			{
+				value: "context",
+				label: "上下文窗口",
+				suffix: ` • ${ctxWin}`,
+				description: "该模型可接收的最大 token 数",
+				icon: "layers",
+			},
+			{
+				value: "maxtokens",
+				label: "最大输出 tokens",
+				suffix: ` • ${maxTok}`,
+				description: "该模型单次最多生成多少 token",
+				icon: "hash",
+			},
+			{
+				value: "override",
+				label: "请求头 / 端点覆盖",
+				suffix: ` • ${hasHeaders ? "有请求头" : override}`,
+				description: "单模型的 HTTP headers、api 与 baseUrl 覆盖",
+				icon: "code",
+			},
+			{ value: "delete", label: "删除此模型", description: "从渠道中移除该模型", icon: "trash" },
+			{ value: "back", label: "返回", description: "回到模型列表", icon: "back" },
 		]);
 		if (!field || field === "back") return false;
 
@@ -1105,7 +1038,7 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 		} else if (field === "override") {
 			await editModelOverride(ctx, providerId, modelId);
 		} else if (field === "delete") {
-			const ok = await ctx.ui.confirm("Delete model?", `Remove "${modelId}" from "${providerId}"?`);
+			const ok = await ctx.ui.confirm("删除模型？", `从渠道「${providerId}」中移除「${modelId}」？`);
 			if (!ok) continue;
 			const saved = await mutateProvider(ctx, providerId, (p) => {
 				const models = Array.isArray(p.models) ? p.models : [];
@@ -1114,7 +1047,7 @@ async function editSingleModel(ctx: CommandContext, providerId: string, modelId:
 				models.splice(index, 1);
 				return true;
 			});
-			if (saved) ctx.ui.notify(`Deleted "${modelId}".`, "info");
+			if (saved) ctx.ui.notify(`已删除模型「${modelId}」。`, "info");
 			return true;
 		}
 	}
@@ -1131,7 +1064,7 @@ async function mutateModel(ctx: CommandContext, providerId: string, modelId: str
 		mutate(models[index]);
 		return true;
 	}).then((saved) => {
-		if (saved) ctx.ui.notify(`Updated "${modelId}".`, "info");
+		if (saved) ctx.ui.notify(`已更新模型「${modelId}」。`, "info");
 		return saved;
 	});
 }
@@ -1147,9 +1080,15 @@ async function editModelOverride(ctx: CommandContext, providerId: string, modelI
 	const currentBase = typeof model?.baseUrl === "string" ? model.baseUrl : "";
 	const currentHeaders = model?.headers && typeof model.headers === "object" ? JSON.stringify(model.headers) : "";
 
-	const base = await ctx.ui.input("baseUrl override (blank = use provider, \"-\" to clear)", currentBase || "e.g. https://api.example.com/v1");
+	const base = await ctx.ui.input(
+		"baseUrl 覆盖（留空 = 用渠道默认，输入 - 清除）",
+		currentBase || "例如 https://api.example.com/v1",
+	);
 	if (base === undefined) return;
-	const headers = await ctx.ui.input("Headers as JSON (blank = keep, \"-\" to clear)", currentHeaders || 'e.g. {"x-api-version":"2024-01"}');
+	const headers = await ctx.ui.input(
+		"请求头 JSON（留空 = 保持不变，输入 - 清除）",
+		currentHeaders || '例如 {"x-api-version":"2024-01"}',
+	);
 	if (headers === undefined) return;
 
 	let parsedHeaders: Record<string, string> | null | undefined;
@@ -1161,7 +1100,7 @@ async function editModelOverride(ctx: CommandContext, providerId: string, modelI
 			if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("not an object");
 			parsedHeaders = obj;
 		} catch (error) {
-			ctx.ui.notify(`Invalid headers JSON: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`请求头 JSON 无效：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 	}
@@ -1204,7 +1143,7 @@ async function addModelEntriesToProvider(ctx: CommandContext, providerId: string
 	}
 	const fresh = dedupe(ids).filter((id) => id && !existing.has(id));
 	if (fresh.length === 0) {
-		ctx.ui.notify("Nothing to add — all selected models already exist.", "info");
+		ctx.ui.notify("没有可添加的模型：选中的模型都已存在。", "info");
 		return;
 	}
 
@@ -1216,7 +1155,7 @@ async function addModelEntriesToProvider(ctx: CommandContext, providerId: string
 		p.models = models;
 		return true;
 	});
-	if (saved) ctx.ui.notify(`Added ${fresh.length} model${fresh.length === 1 ? "" : "s"} to "${providerId}".`, "info");
+	if (saved) ctx.ui.notify(`已向「${providerId}」添加 ${fresh.length} 个模型。`, "info");
 }
 
 async function reprobeProvider(ctx: CommandContext, providerId: string) {
@@ -1224,37 +1163,37 @@ async function reprobeProvider(ctx: CommandContext, providerId: string) {
 	try {
 		provider = loadModelsConfig().providers?.[providerId];
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
 	if (provider?.api === "anthropic-messages") {
-		ctx.ui.notify("Anthropic-style endpoints don't expose /models. Use 'Add models manually'.", "warning");
+		ctx.ui.notify("Anthropic 风格端点不提供 /models，请用「手动添加模型」。", "warning");
 		return;
 	}
 	const baseUrl = typeof provider?.baseUrl === "string" ? provider.baseUrl : "";
 	if (!baseUrl) {
-		ctx.ui.notify(`Provider "${providerId}" has no baseUrl to probe.`, "error");
+		ctx.ui.notify(`渠道「${providerId}」没有 baseUrl，无法探测。`, "error");
 		return;
 	}
 
 	const apiKey = apiKeyFromProvider(provider);
 	let probed: ProbeItem[];
 	try {
-		ctx.ui.notify(`Probing ${buildProbeUrl(baseUrl)} ...`, "info");
+		ctx.ui.notify(`正在探测 ${buildProbeUrl(baseUrl)} …`, "info");
 		probed = await probeOpenAIModels(baseUrl, apiKey.mode, apiKey.value);
 	} catch (error) {
-		ctx.ui.notify(`Probe failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`探测失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
 
 	const existing = new Set((Array.isArray(provider.models) ? provider.models : []).map(modelIdOf));
 	const novel = probed.filter((item) => !existing.has(item.value));
 	if (novel.length === 0) {
-		ctx.ui.notify("No new models — everything the endpoint returned is already configured.", "info");
+		ctx.ui.notify("没有新模型：端点返回的模型都已配置。", "info");
 		return;
 	}
 
-	const picked = await pickMany(ctx, `New models for ${providerId}`, novel);
+	const picked = await pickMany(ctx, `选择要添加的模型 · ${providerId}`, novel);
 	if (!picked || picked.length === 0) return;
 	await addModelEntriesToProvider(ctx, providerId, picked);
 }
@@ -1264,7 +1203,7 @@ async function addModelsToProvider(ctx: CommandContext, providerId: string) {
 	try {
 		provider = loadModelsConfig().providers?.[providerId];
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
 	const style: ProviderStyle =
@@ -1283,7 +1222,7 @@ async function deleteProviderFlow(ctx: CommandContext) {
 		try {
 			config = loadModelsConfig();
 		} catch (error) {
-			ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 
@@ -1291,7 +1230,7 @@ async function deleteProviderFlow(ctx: CommandContext) {
 		const providerIds = Object.keys(config.providers).sort((a, b) => a.localeCompare(b));
 		if (providerIds.length === 0) {
 			ctx.ui.notify(
-				deletedAny ? `No providers left in ${MODELS_JSON_PATH}` : `No providers found in ${MODELS_JSON_PATH}`,
+				deletedAny ? `${MODELS_JSON_PATH} 中已没有渠道。` : `${MODELS_JSON_PATH} 中还没有任何渠道。`,
 				deletedAny ? "info" : "warning",
 			);
 			return;
@@ -1299,12 +1238,13 @@ async function deleteProviderFlow(ctx: CommandContext) {
 
 		const choice = await selectOne(
 			ctx,
-			"Delete provider",
+			"选择要删除的渠道",
 			providerIds.map((providerId) => {
 				const inline = describeProviderInline(providerId, config.providers?.[providerId]);
 				return {
 					value: providerId,
 					label: inline.label,
+					icon: "server",
 					suffix: inline.suffix,
 					searchText: inline.searchText,
 				};
@@ -1314,7 +1254,7 @@ async function deleteProviderFlow(ctx: CommandContext) {
 		if (!choice) return;
 
 		const provider = config.providers[choice];
-		const confirmed = await ctx.ui.confirm("Delete provider?", describeProvider(choice, provider));
+		const confirmed = await ctx.ui.confirm("删除渠道？", describeProvider(choice, provider));
 		const selectedIndex = providerIds.indexOf(choice);
 		cursor = selectedIndex;
 		if (!confirmed) continue;
@@ -1325,29 +1265,44 @@ async function deleteProviderFlow(ctx: CommandContext) {
 		try {
 			saveModelsConfig(config);
 		} catch (error) {
-			ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			ctx.ui.notify(`写入 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 			return;
 		}
 
 		deletedAny = true;
-		ctx.ui.notify(`Deleted provider \"${choice}\" from ${MODELS_JSON_PATH}`, "info");
+		ctx.ui.notify(`已从 ${MODELS_JSON_PATH} 删除渠道「${choice}」。`, "info");
 	}
 }
 
 async function promptProviderStyle(
 	ctx: CommandContext,
 ): Promise<{ style: ProviderStyle; api: ProviderApi } | null> {
-	const providerStyleLabel = await selectOne(ctx, "Provider style", [
-		"OpenAI-compatible",
-		"Anthropic-compatible",
-		"Ollama-compatible",
+	const providerStyleLabel = await selectOne(ctx, "渠道协议", [
+		{
+			value: "openai",
+			label: "OpenAI 兼容",
+			description: "Chat Completions：/v1/chat/completions；最常见的中转协议",
+			icon: "provider-openai",
+		},
+		{
+			value: "anthropic",
+			label: "Anthropic 兼容",
+			description: "Messages：/v1/messages；Claude 系中转",
+			icon: "provider-anthropic",
+		},
+		{
+			value: "ollama",
+			label: "Ollama 兼容",
+			description: "本地 Ollama 或同类服务，通常无需鉴权",
+			icon: "provider-ollama",
+		},
 	]);
 	if (!providerStyleLabel) return null;
 
 	const style: ProviderStyle =
-		providerStyleLabel === "Anthropic-compatible"
+		providerStyleLabel === "anthropic"
 			? "anthropic"
-			: providerStyleLabel === "Ollama-compatible"
+			: providerStyleLabel === "ollama"
 				? "ollama"
 				: "openai";
 	const api: ProviderApi = style === "anthropic" ? "anthropic-messages" : "openai-completions";
@@ -1360,24 +1315,24 @@ async function promptEndpoint(
 	api: ProviderApi,
 ): Promise<{ normalized: string; raw: string } | null> {
 	const endpointInput = await ctx.ui.input(
-		"Endpoint",
+		"接口地址（base URL）",
 		style === "anthropic"
-			? "e.g. https://api.anthropic-proxy.com/v1"
+			? "例如 https://api.anthropic-proxy.com/v1"
 			: style === "ollama"
-				? "e.g. http://localhost:11434/v1"
-				: "e.g. https://api.example.com/v1 or http://localhost:11434/v1",
+				? "例如 http://localhost:11434/v1"
+				: "例如 https://api.example.com/v1 或 http://localhost:11434/v1",
 	);
 	if (endpointInput === undefined) return null;
 	const raw = endpointInput.trim();
 	if (!raw) {
-		ctx.ui.notify("Endpoint is required.", "error");
+		ctx.ui.notify("必须填写接口地址。", "error");
 		return null;
 	}
 
 	try {
 		return { normalized: normalizeEndpoint(raw, api), raw };
 	} catch (error) {
-		ctx.ui.notify(`Invalid endpoint: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`接口地址无效：${error instanceof Error ? error.message : String(error)}`, "error");
 		return null;
 	}
 }
@@ -1387,7 +1342,7 @@ async function confirmEndpointReuse(ctx: CommandContext, normalizedEndpoint: str
 	try {
 		config = loadModelsConfig();
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
 
@@ -1395,8 +1350,8 @@ async function confirmEndpointReuse(ctx: CommandContext, normalizedEndpoint: str
 	if (providersWithSameEndpoint.length === 0) return true;
 
 	return ctx.ui.confirm(
-		"Endpoint already exists",
-		`This endpoint is already used by:\n${providersWithSameEndpoint.map((id) => `- ${id}`).join("\n")}\n\nAdd another provider with the same endpoint?`,
+		"该接口地址已存在",
+		`以下渠道已经使用这个地址：\n${providersWithSameEndpoint.map((id) => `- ${id}`).join("\n")}\n\n仍要再添加一个同地址的渠道吗？`,
 	);
 }
 
@@ -1413,26 +1368,26 @@ async function promptProviderId(ctx: CommandContext, normalizedEndpoint: string)
 
 	while (true) {
 		const providerNameInput = await ctx.ui.input(
-			suggestionTaken ? "Provider name (must be unique)" : `Provider name (blank = ${providerIdSuggestion})`,
-			"e.g. custom-example-com",
+			suggestionTaken ? "渠道 ID（必须唯一）" : `渠道 ID（留空 = ${providerIdSuggestion}）`,
+			"例如 custom-example-com",
 		);
 		if (providerNameInput === undefined) return null;
 		const providerId = slugify(providerNameInput.trim() || providerIdSuggestion);
 		if (!providerId) {
-			ctx.ui.notify("Provider name is required.", "error");
+			ctx.ui.notify("必须填写渠道 ID。", "error");
 			continue;
 		}
 
 		// Provider names must be unique — never silently overwrite an existing one.
 		if (existingIds.has(providerId)) {
-			ctx.ui.notify(`Provider "${providerId}" already exists. Choose a different name.`, "warning");
+			ctx.ui.notify(`渠道「${providerId}」已存在，请换一个 ID。`, "warning");
 			continue;
 		}
 
 		if (BUILTIN_PROVIDER_IDS.has(providerId)) {
 			const ok = await ctx.ui.confirm(
-				"Override built-in provider?",
-				`"${providerId}" matches a built-in provider id. Saving this will override that provider in the active models config. Continue?`,
+				"覆盖内置渠道？",
+				`「${providerId}」与内置 provider ID 同名。保存后会覆盖当前 models.yml 中的该渠道。继续？`,
 			);
 			if (!ok) continue;
 		}
@@ -1445,7 +1400,7 @@ async function persistProvider(ctx: CommandContext, providerId: string, provider
 	try {
 		config = loadModelsConfig();
 	} catch (error) {
-		ctx.ui.notify(`Could not read ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`读取 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
 
@@ -1453,7 +1408,7 @@ async function persistProvider(ctx: CommandContext, providerId: string, provider
 	if (config.providers[providerId]) {
 		// Names are validated unique at prompt time; this only triggers if the
 		// config changed underneath us. Refuse rather than overwrite.
-		ctx.ui.notify(`Provider "${providerId}" already exists. Not overwriting.`, "error");
+		ctx.ui.notify(`渠道「${providerId}」已存在，未执行覆盖。`, "error");
 		return false;
 	}
 
@@ -1461,7 +1416,7 @@ async function persistProvider(ctx: CommandContext, providerId: string, provider
 	try {
 		saveModelsConfig(config);
 	} catch (error) {
-		ctx.ui.notify(`Could not write ${MODELS_JSON_PATH}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`写入 ${MODELS_JSON_PATH} 失败：${error instanceof Error ? error.message : String(error)}`, "error");
 		return false;
 	}
 	return true;
@@ -1484,8 +1439,8 @@ async function addProviderFlow(ctx: CommandContext) {
 	if (apiKey.mode === "none") {
 		ctx.ui.notify(
 			style === "ollama"
-				? 'No API key selected. Using "ollama" automatically in the models config.'
-				: 'No API key selected. Using "dummy" automatically in the models config.',
+				? '未选择密钥：会在 models.yml 中自动写入 "ollama"。'
+				: '未选择密钥：会在 models.yml 中自动写入占位符 "dummy"。',
 			"info",
 		);
 	}
@@ -1503,10 +1458,32 @@ async function addProviderFlow(ctx: CommandContext) {
 		// per model later via Edit provider → Edit a model.
 		{ reasoning: "xhigh", vision: true },
 	);
+
+	const styleLabel = style === "anthropic" ? "Anthropic 兼容" : style === "ollama" ? "Ollama 兼容" : "OpenAI 兼容";
+	const keyLabel =
+		apiKey.mode === "none"
+			? "无密钥（自动占位）"
+			: apiKey.mode === "env"
+				? `环境变量 $${apiKey.value ?? ""}`
+				: apiKey.mode === "shell"
+					? "命令读取"
+					: "直接保存在 models.yml";
+	const uniqueModels = dedupe(modelIds);
+	const summary = [
+		`渠道 ID：${providerId}`,
+		`协议：${styleLabel}`,
+		`地址：${endpoint.normalized}`,
+		`Key：${keyLabel}`,
+		`模型：${uniqueModels.length} 个`,
+		"",
+		`写入：${MODELS_JSON_PATH}`,
+		"注意：保存会重写该 YAML 文件，注释可能丢失。",
+	].join("\n");
+	if (!(await ctx.ui.confirm("确认保存渠道？", summary))) return;
 	if (!(await persistProvider(ctx, providerId, providerConfig))) return;
 
-	ctx.ui.notify(`Saved provider \"${providerId}\" to ${MODELS_JSON_PATH}`, "info");
-	ctx.ui.notify("Open /model to use your new provider.", "info");
+	ctx.ui.notify(`已把渠道「${providerId}」保存到 ${MODELS_JSON_PATH}。`, "info");
+	ctx.ui.notify("打开 /model 即可选择新渠道的模型。", "info");
 }
 
 async function collectModelIds(
@@ -1521,24 +1498,27 @@ async function collectModelIds(
 		return promptModelIdsOneByOne(ctx, style);
 	}
 
-	const modelMode = await selectOne(ctx, "Models", ["Auto probe from /models", "Add manually"]);
+	const modelMode = await selectOne(ctx, "模型列表", [
+		{ value: "probe", label: "自动探测 /models", description: "请求端点并列出可用模型", icon: "search" },
+		{ value: "manual", label: "手动输入", description: "逐个输入模型 ID", icon: "pen" },
+	]);
 	if (!modelMode) return null;
-	if (modelMode !== "Auto probe from /models") {
+	if (modelMode !== "probe") {
 		return promptModelIdsOneByOne(ctx, style);
 	}
 
 	try {
-		ctx.ui.notify(`Probing ${buildProbeUrl(normalizedEndpoint)} ...`, "info");
+		ctx.ui.notify(`正在探测 ${buildProbeUrl(normalizedEndpoint)} …`, "info");
 		const probedModels = await probeOpenAIModels(normalizedEndpoint, apiKey.mode, apiKey.value);
 		if (probedModels.length === 0) {
-			ctx.ui.notify("Probe succeeded but returned no models. Switching to manual entry.", "warning");
+			ctx.ui.notify("探测成功，但端点没有返回模型；改为手动输入。", "warning");
 			return promptModelIdsOneByOne(ctx, style);
 		}
-		return pickMany(ctx, "Select models", probedModels);
+		return pickMany(ctx, "选择模型", probedModels);
 	} catch (error) {
-		const schemeHint = hasExplicitScheme(trimmedEndpointInput) ? "" : "\n\nNo http:// or https:// was provided.";
+		const schemeHint = hasExplicitScheme(trimmedEndpointInput) ? "" : "\n\n未提供 http:// 或 https://。";
 		ctx.ui.notify(
-			`Auto probe failed: ${error instanceof Error ? error.message : String(error)}.${schemeHint}\n\nSwitching to manual entry.`,
+			`自动探测失败：${error instanceof Error ? error.message : String(error)}。${schemeHint}\n\n改为手动输入。`,
 			"warning",
 		);
 		return promptModelIdsOneByOne(ctx, style);
@@ -1546,36 +1526,35 @@ async function collectModelIds(
 }
 
 export default async function betterCustomWizard(pi: ExtensionAPI) {
-	if (IS_OMP) {
-		const { truncate } = await import("@oh-my-pi/pi-tui/text/width");
-		const { decodeKey } = await import("@oh-my-pi/pi-tui/driver/input/keys");
-		truncateToWidth = truncate;
-		readKey = (data) => {
-			const key = decodeKey(data, { kitty: false, backspaceIsCtrl: false });
-			if (key?.kind === "release") return {};
-			return { id: key?.id, text: key?.text ?? plainInput(data) };
-		};
-	} else {
-		// OMP rejects literal Pi TUI imports even in branches it never executes.
-		const piTuiPackage = "@mariozechner/pi-tui";
-		const tui = await import(piTuiPackage);
-		truncateToWidth = tui.truncateToWidth;
-		readKey = (data) => {
-			if (tui.isKeyRelease(data)) return {};
-			return { id: tui.parseKey(data), text: tui.decodeKittyPrintable(data) ?? plainInput(data) };
-		};
-	}
-
 	pi.registerCommand("better-custom", {
-		description: "Wizard for adding, editing, or deleting custom providers in the active models config",
+		description: "中文交互式添加/编辑/删除自定义模型渠道（baseUrl + Key）",
 		handler: async (_args, ctx) => {
-			const action = await selectOne(ctx, "Better custom", ["Add provider", "Edit provider", "Delete provider"]);
+			const action = await selectOne(ctx, "自定义模型渠道", [
+				{
+					value: "add",
+					label: "添加渠道",
+					description: "填写 baseUrl、Key，自动探测模型并写入 models.yml",
+					icon: "plus",
+				},
+				{
+					value: "edit",
+					label: "编辑渠道",
+					description: "改模型、思考强度、视觉、上下文、请求头，或重命名",
+					icon: "pen",
+				},
+				{
+					value: "delete",
+					label: "删除渠道",
+					description: "从 models.yml 中移除渠道",
+					icon: "trash",
+				},
+			]);
 			if (!action) return;
-			if (action === "Edit provider") {
+			if (action === "edit") {
 				await editProviderFlow(ctx);
 				return;
 			}
-			if (action === "Delete provider") {
+			if (action === "delete") {
 				await deleteProviderFlow(ctx);
 				return;
 			}

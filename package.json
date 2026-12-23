@@ -1,7 +1,7 @@
 {
-  "name": "better-custom",
-  "version": "0.4.3",
-  "description": "Pi and Oh My Pi extension for managing custom providers through an interactive wizard.",
+  "name": "better-custom-zh",
+  "version": "0.1.0",
+  "description": "Oh My Pi（omp）中文自定义模型渠道向导：交互式填写 baseUrl 与 Key，自动探测模型，并针对 Tern 原生界面优化。",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -27,7 +27,10 @@
     "anthropic",
     "ollama",
     "llm",
-    "ai"
+    "ai",
+    "zh-cn",
+    "chinese",
+    "tern"
   ],
   "license": "MIT",
   "engines": {
@@ -38,13 +41,10 @@
     "README.md",
     "LICENSE"
   ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/ratatulieoi/better-custom.git"
-  },
-  "homepage": "https://github.com/ratatulieoi/better-custom#readme",
-  "bugs": {
-    "url": "https://github.com/ratatulieoi/better-custom/issues"
+  "omp": {
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "pi": {
     "extensions": [

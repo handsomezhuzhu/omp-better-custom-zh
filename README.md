@@ -1,122 +1,103 @@
-# better-custom
+# better-custom-zh
 
-A better way to add custom providers for Pi and Oh My Pi (OMP).
+Oh My Pi（omp）的中文自定义模型渠道向导。基于
+[ratatulieoi/better-custom](https://github.com/ratatulieoi/better-custom)
+（MIT）修改，保留原有能力，重做了中文文案与 Tern 原生界面适配。
 
-## Compatibility
+## 它解决什么
 
-Supports Pi and OMP 19.x from the same entry point. The extension uses the
-running host's keyboard and text-rendering helpers. Pi keeps its JSON config.
-OMP uses its own agent directory and preserves the existing config format.
-Neither host needs the other host's packages installed.
-
-## Features
-
-- Add, edit, or delete custom providers from an interactive wizard
-- Supports:
-  - OpenAI-compatible endpoints
-  - Anthropic-compatible endpoints
-  - Ollama-compatible endpoints
-- Uses the running host's agent directory automatically
-  - Pi: `models.json`
-  - OMP: `models.yml` / `models.yaml`
-- API key modes:
-  - API key (stored verbatim in the active models config)
-  - none (writes a placeholder so the provider still loads)
-  - existing `$ENV` and `!command` keys are still resolved when re-probing
-- Auto-probe `/models` for OpenAI-compatible endpoints
-- Multi-select model picker for probed models
-- Unique provider names — the wizard refuses to overwrite an existing provider
-- Image input enabled by default (`input: ["text", "image"]`) so vision-capable
-  models receive images instead of having them silently dropped
-- Reasoning enabled by default at the `xhigh` ceiling for newly added models
-- Safe delete flow for whole providers or individual models
-
-## Install
-
-From npm:
-
-```bash
-pi install npm:better-custom
-```
-
-From GitHub:
-
-```bash
-pi install https://github.com/ratatulieoi/better-custom
-```
-
-## Usage
-
-After installing, reload pi if needed, then run:
+omp 没有通用的「填 baseUrl + Key 新建渠道」交互界面。这个扩展补上：
 
 ```text
 /better-custom
 ```
 
-The wizard can:
+- 添加渠道：协议 → 接口地址 → 渠道 ID → Key 来源 → 探测/手填模型 → 确认保存
+- 编辑渠道：重新探测模型、批量设置上下文、逐个编辑模型、重命名、删除
+- 删除渠道：选择后确认，直接改 `models.yml`
 
-1. Add a provider
-2. Edit a provider
-3. Delete a provider
+## 中文版改了什么
 
-### Add a provider
+- 所有菜单、输入框、确认框、错误提示改为中文。
+- 使用 Tern 原生选择器：`ctx.ui.select`（图标 + 描述 + 搜索）和
+  `ctx.ui.askDialog`（多选模型）。不再手绘 `render(width)` 文本行，
+  因此 Tern 会用自己的主题、间距、窄屏布局和键盘导航来画。
+- 图标：`server` / `plus` / `pen` / `trash` / `key` / `sparkle` /
+  `eye` / `layers` / `hash` / `code`，终端没有对应图标时自动省略。
+- 模型多选优先用 Tern 的勾选对话框；宿主不支持时退回原生 checkbox 选择循环。
+- Key 来源改为四种：
+  1. 直接保存（明文写 `models.yml`）
+  2. 环境变量（写 `$VAR`，不落明文）
+  3. 命令读取（写 `!cmd`，运行时执行）
+  4. 无密钥（本地/免鉴权，写入占位符）
+- 保存前显示摘要：渠道 ID、协议、地址、Key 来源、模型数量、写入路径，
+  并明确提示 YAML 会被重写、注释可能丢失。
+- 新模型默认：文本 + 图片，思考强度上限 `xhigh`，可在「编辑渠道 → 逐个编辑模型」里改。
 
-Guides you through:
+## 安装
 
-- provider style (OpenAI / Anthropic / Ollama)
-- endpoint
-- provider name (must be unique)
-- API key method (API key or none)
-- model discovery (auto-probe `/models`) or manual model entry
+本地开发用 `link`，改完重启 omp 即生效：
 
-Newly added models default to `input: ["text", "image"]` and `reasoning: true`
-at the `xhigh` ceiling. Tune any of this later via Edit provider.
+```bash
+omp plugin link E:/omp-better-custom-zh
+```
 
-### Edit a provider
+或复制到用户扩展目录：
 
-Pick a provider, then choose:
+```bash
+# Windows
+xcopy /E /I E:\omp-better-custom-zh "%USERPROFILE%\.omp\agent\extensions\better-custom-zh"
+```
 
-- Re-probe for new models — query `/models` again and add ones not yet configured
-- Set context window (all models) — apply one `contextWindow` to every model
-- Edit per model — pick a model and edit a single field:
-  - Reasoning ceiling (`off` → `xhigh`)
-  - Vision (text+image vs text-only)
-  - Context window
-  - Max output tokens
-  - Headers / endpoint override (per-model `baseUrl` and JSON `headers`)
-  - Delete this model
-- Add models manually
-- Rename provider — change the provider name (key) in the active models config
+重启 omp（新扩展模块不会靠 `/reload` 热加载），然后输入：
 
-Per-model edits change one field in place, so untouched fields (cost, headers,
-overrides) are preserved.
+```text
+/better-custom
+```
 
-### Delete a provider
+## 使用顺序
 
-Lists configured providers and removes the selected one after confirmation.
+### 添加渠道
 
-## How reasoning maps to pi
+1. 选择协议：OpenAI 兼容 / Anthropic 兼容 / Ollama 兼容
+2. 填接口地址（OpenAI 协议通常要带 `/v1`）
+3. 填渠道 ID（留空会按域名生成建议值）
+4. 选择 Key 来源并填值
+5. 选择「自动探测 /models」或「手动输入」
+6. 多选要加入的模型
+7. 确认摘要后保存
 
-pi exposes six thinking levels: `off, minimal, low, medium, high, xhigh`. When a
-model has `reasoning: true`, pi treats `minimal` through `high` as available.
-`xhigh` is opt-in and only unlocked when explicitly mapped, and any level set to
-`null` is removed. The wizard writes a `thinkingLevelMap` to unlock `xhigh` or to
-cap reasoning below `high`.
+保存后打开 `/model` 即可看到 `渠道ID/模型ID`。
 
-## Configuration
+### 编辑渠道
 
-The extension uses the host-provided agent directory instead of hard-coding
-`~/.pi/agent`. Existing `models.yml`, `models.yaml`, or `models.json` files are
-kept in their current format. A fresh OMP config is created as `models.yml`;
-normal Pi continues to use `models.json`.
+- 重新探测新模型
+- 批量设置上下文窗口
+- 逐个编辑模型：思考强度、视觉、上下文、最大输出、请求头 / 端点覆盖、删除
+- 重命名渠道
+- 手动添加模型
 
-Saving YAML rewrites its formatting and does not preserve comments.
+## 配置位置
 
-## Files
+沿用 omp 的模型配置：
 
-- `index.ts` — extension entry point
-- `package.json` — pi package manifest
+```text
+~/.omp/agent/models.yml
+```
 
-## License
+已有 `models.yaml` / `models.json` 会保持原格式。YAML 保存会重写文件，
+**不保留注释**；改前建议备份。
 
-MIT
+## 已知限制
+
+- 自动探测依赖 `GET {baseUrl}/models` 返回 OpenAI 风格
+  `{ "data": [ { "id": "..." } ] }`；Anthropic 风格端点请手动输入模型。
+- 未知模型回退到 omp 默认上下文（通常 128k）。
+- 这是本地分支，未发布 npm；升级上游后需要手动合并。
+- 第三方扩展，会读写 `models.yml` 并处理 Key，请自行审阅源码。
+
+## 上游与许可
+
+- 上游：[ratatulieoi/better-custom](https://github.com/ratatulieoi/better-custom)
+- 更上游：[real-wudaoshi/better-custom](https://github.com/real-wudaoshi/better-custom)
+- 许可：MIT，见 `LICENSE`
